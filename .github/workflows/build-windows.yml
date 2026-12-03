@@ -67,7 +67,9 @@ jobs:
           Start-Sleep -Seconds 12
           $app.Refresh()
           if ($app.HasExited) { throw "Installed application exited during startup with code $($app.ExitCode)." }
-          Stop-Process -Id $app.Id -Force
+          & taskkill.exe /PID $app.Id /T /F | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Could not stop the application process tree." }
+          Start-Sleep -Seconds 2
           $remove = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($remove.ExitCode -ne 0) { throw "Uninstallation failed with exit code $($remove.ExitCode)." }
           if (Test-Path $appExe) { throw "Application files remain after uninstall." }
