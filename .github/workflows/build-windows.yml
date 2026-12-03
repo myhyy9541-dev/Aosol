@@ -45,7 +45,7 @@ jobs:
       - name: Compile installable Setup EXE
         shell: pwsh
         run: |
-          $compiler = "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe"
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $compiler)) { throw "Inno Setup compiler not found at $compiler" }
           & $compiler "installer\Aosol.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
