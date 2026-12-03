@@ -35,10 +35,12 @@ class ImportPreviewDialog(tk.Toplevel):
         page = self.page_scroll.content
         summary = tk.Frame(page, bg=WHITE, highlightbackground=BORDER, highlightthickness=1)
         summary.pack(fill="x", padx=15, pady=12)
-        summary_text = f"الأوراق: {batch.get('sheet', '')}    •    صفوف البيانات: {batch.get('rowsScanned', 0)}    •    صالح للاستيراد: {batch.get('validCount', 0)}    •    مرفوض / مكرر: {batch.get('issueCount', 0)}"
+        added_count = batch.get("addedCount", batch.get("validCount", 0))
+        updated_count = batch.get("updatedCount", 0)
+        summary_text = f"الأوراق: {batch.get('sheet', '')}    •    صفوف البيانات: {batch.get('rowsScanned', 0)}    •    إضافة جديدة: {added_count}    •    تحديث موجود: {updated_count}    •    مرفوض: {batch.get('issueCount', 0)}"
         tk.Label(summary, text=summary_text, bg=WHITE, fg=NAVY, font=("Tahoma", 10, "bold"), anchor="e").pack(fill="x", padx=13, pady=11)
         if batch.get("duplicateCount"):
-            tk.Label(summary, text=f"الأكواد المكررة: {batch['duplicateCount']} — تم استبعادها من القائمة الصالحة ولن تُستبدل البيانات الموجودة.", bg=WHITE, fg="#a75a18", font=("Tahoma", 9), anchor="e").pack(fill="x", padx=13, pady=(0, 10))
+            tk.Label(summary, text=f"تكرارات داخل الملف: {batch['duplicateCount']} — استُبعدت الصفوف المكررة، أما الأكواد الموجودة في السجل فستُحدّث بدل إضافة نسخة جديدة.", bg=WHITE, fg="#a75a18", font=("Tahoma", 9), anchor="e").pack(fill="x", padx=13, pady=(0, 10))
 
         table = tk.Frame(page, bg=WHITE, highlightbackground=BORDER, highlightthickness=1)
         table.pack(fill="both", expand=True, padx=15, pady=(0, 10))
@@ -57,18 +59,19 @@ class ImportPreviewDialog(tk.Toplevel):
         hs.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
 
         for asset in batch.get("assets", []):
-            self.tree.insert("", "end", values=(asset.get("sourceRow", "—"), asset.get("code", ""), asset.get("name", ""), "جاهز للاستيراد", "لا توجد أخطاء"), tags=("valid",))
+            action = "سيُحدّث" if asset.get("importAction") == "update" else "ستُضاف"
+            self.tree.insert("", "end", values=(asset.get("sourceRow", "—"), asset.get("code", ""), asset.get("name", ""), action, "لا توجد أخطاء"), tags=("valid",))
         for issue in batch.get("issues", []):
             self.tree.insert("", "end", values=(issue.get("row", ""), issue.get("code", ""), issue.get("name", ""), "مرفوض", issue.get("reason", "")), tags=("invalid",))
 
         footer = tk.Frame(self, bg=BG)
         footer.pack(fill="x", padx=15, pady=(0, 14))
         self._button(footer, "إلغاء", self.destroy).pack(side="left", padx=5)
-        button = self._button(footer, f"استيراد {batch.get('validCount', 0)} أصل صالح", self.confirm, primary=True)
+        button = self._button(footer, f"تنفيذ {added_count} إضافة و{updated_count} تحديث", self.confirm, primary=True)
         button.pack(side="left", padx=5)
         if not batch.get("assets"):
             button.configure(state="disabled")
-        tk.Label(footer, text="لن تُحفظ أي تغييرات قبل تأكيدك. الصفوف الصالحة فقط هي التي ستُضاف.", bg=BG, fg="#718096", font=("Tahoma", 9), anchor="e").pack(side="right", padx=8)
+        tk.Label(footer, text="لن تُحفظ أي تغييرات قبل تأكيدك. ستُضاف الأكواد الجديدة وتُحدّث السجلات المطابقة.", bg=BG, fg="#718096", font=("Tahoma", 9), anchor="e").pack(side="right", padx=8)
 
     @staticmethod
     def _button(parent: tk.Widget, text: str, command: Callable[[], None], primary: bool = False) -> tk.Button:
@@ -81,7 +84,9 @@ class ImportPreviewDialog(tk.Toplevel):
         assets = self.batch.get("assets", [])
         if not assets:
             return
-        if not messagebox.askyesno("تأكيد الاستيراد", f"سيتم إضافة {len(assets)} أصل إلى السجل المحلي. هل تريد المتابعة؟", parent=self):
+        added = self.batch.get("addedCount", len(assets))
+        updated = self.batch.get("updatedCount", 0)
+        if not messagebox.askyesno("تأكيد الاستيراد", f"سيتم إضافة {added} أصل جديد وتحديث {updated} أصل موجود في السجل المحلي. هل تريد المتابعة؟", parent=self):
             return
         self.on_import(assets)
         self.destroy()

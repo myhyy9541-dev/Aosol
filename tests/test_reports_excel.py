@@ -260,10 +260,65 @@ class ExcelImportExportTests(unittest.TestCase):
             period_headers = [period["التفاصيل"].cell(5, col).value for col in range(1, period["التفاصيل"].max_column + 1)]
             rate_col = period_headers.index("المعدل السنوي من القيمة القابلة للإهلاك (%)") + 1
             self.assertEqual(period["التفاصيل"].cell(6, rate_col).value, 20)
-            self.assertEqual(period["التفاصيل"].cell(6, rate_col).number_format, '0.0"%"')
+            self.assertEqual(period["التفاصيل"].cell(6, rate_col).number_format, '0.00"%"')
             custom = load_workbook(custom_path, data_only=True)["تفاصيل الأصول"]
             self.assertEqual(custom.cell(6, 3).value, 20)
-            self.assertEqual(custom.cell(6, 3).number_format, '0.0"%"')
+            self.assertEqual(custom.cell(6, 3).number_format, '0.00"%"')
+
+    def test_configured_decimal_precision_changes_display_not_report_values(self):
+        asset = sample(purchaseCost=12000.123456, additionalCosts=0.123456, salvageValue=2000.000001)
+        report = build_asset_report([asset], date(2025, 1, 1), date(2025, 12, 31))
+        headers, rows, _ = report_view(report, "حركة الأصول للفترة")
+        amount_column = next(index for index, header in enumerate(headers) if "التكلفة" in header) + 1
+        expected_raw_value = rows[0][amount_column - 1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            register_path = root / "register.xlsx"
+            report_path = root / "report.xlsx"
+            custom_path = root / "custom.xlsx"
+            csv_path = root / "report.csv"
+            export_assets_workbook(register_path, [asset], "شركة الاختبار", "ريال يمني", decimals=3)
+            export_report_workbook(report_path, report, "شركة الاختبار", "ريال يمني", decimals=3)
+            from aosol_excel import export_custom_period_workbook
+            export_custom_period_workbook(
+                custom_path, [asset], "شركة الاختبار", "ريال يمني", date(2025, 1, 1), date(2025, 12, 31),
+                columns=["code", "totalCost"], include_overall=False, include_periods=False,
+                include_details=True, include_accounts=False, include_categories=False,
+                include_departments=False, decimals=3,
+            )
+            export_report_csv(csv_path, report, "حركة الأصول للفترة", decimals=3)
+
+            register = load_workbook(register_path, data_only=True)
+            self.assertEqual(register["سجل الأصول"]["G6"].value, 12000.123456)
+            self.assertEqual(register["سجل الأصول"]["G6"].number_format, "#,##0.000;[Red](#,##0.000);-")
+            period = load_workbook(report_path, data_only=True)
+            cell = period["التفاصيل"].cell(6, amount_column)
+            self.assertAlmostEqual(cell.value, expected_raw_value, places=8)
+            self.assertEqual(cell.number_format, "#,##0.000;[Red](#,##0.000);-")
+            custom = load_workbook(custom_path, data_only=True)["تفاصيل الأصول"]
+            self.assertAlmostEqual(custom["B6"].value, asset["purchaseCost"] + asset["additionalCosts"], places=8)
+            self.assertEqual(custom["B6"].number_format, "#,##0.000;[Red](#,##0.000);-")
+            with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+                csv_rows = list(csv.reader(stream))
+            self.assertEqual(csv_rows[1][amount_column - 1], f"{expected_raw_value:.3f}")
+
+            from aosol_core import export_csv
+            asset_csv_path = root / "assets.csv"
+            export_csv(asset_csv_path, [asset], decimals=3)
+            with asset_csv_path.open(encoding="utf-8-sig", newline="") as stream:
+                self.assertEqual(next(csv.DictReader(stream))["purchaseCost"], "12000.123")
+
+    def test_decimal_places_setting_is_included_in_backup_and_restored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = AssetStore(Path(directory) / "source.db")
+            source.set_setting("decimal_places", "4")
+            backup = source.backup_data()
+            self.assertEqual(backup["settings"]["decimalPlaces"], "4")
+            target = AssetStore(Path(directory) / "target.db")
+            target.restore(backup, replace=True)
+            self.assertEqual(target.get_setting("decimal_places"), "4")
+            source.close()
+            target.close()
 
     def test_formula_like_asset_text_is_plain_text_in_all_report_exports(self):
         payload = '=HYPERLINK("https://example.invalid", "open")'
@@ -317,6 +372,140 @@ class ExcelImportExportTests(unittest.TestCase):
             self.assertEqual(target.get_setting("currency"), "ريال سعودي")
             source.close()
             target.close()
+
+    def test_addition_order_is_persistent_and_legacy_rows_migrate_in_rowid_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "legacy.db"
+            import json
+            import sqlite3
+            connection = sqlite3.connect(db_path)
+            connection.execute("CREATE TABLE assets (id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            for asset_id, code, name in (("old-1", "OLD-1", "Zulu"), ("old-2", "OLD-2", "Alpha")):
+                payload = sample(id=asset_id, code=code, name=name)
+                connection.execute("INSERT INTO assets VALUES(?,?,?,?,?)", (asset_id, code, name, json.dumps(payload), "2024-01-01T00:00:00"))
+            connection.commit()
+            connection.close()
+
+            store = AssetStore(db_path)
+            self.assertEqual([item["code"] for item in store.all()], ["OLD-1", "OLD-2"])
+            self.assertEqual([item["additionOrder"] for item in store.all()], [1, 2])
+            store.save(sample(id="old-1", code="OLD-1", name="Renamed"))
+            store.save(sample(id="new-3", code="NEW-3", name="Third"))
+            store.close()
+
+            reopened = AssetStore(db_path)
+            self.assertEqual([item["code"] for item in reopened.all()], ["OLD-1", "OLD-2", "NEW-3"])
+            self.assertEqual([item["additionOrder"] for item in reopened.all()], [1, 2, 3])
+            reopened.close()
+
+    def test_upsert_many_matches_codes_case_insensitively_and_preserves_blanks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = AssetStore(Path(directory) / "store.db")
+            store.save(sample(id="persisted", code="AST-OLD", name="الاسم الأصلي", department="الإدارة الأصلية"))
+            before = store.all()[0]
+            result = store.upsert_many([
+                {"code": "ast-old", "name": "", "department": "", "location": "موقع جديد"},
+                sample(id="new-id", code="AST-NEW", name="أصل جديد", purchaseCost=500),
+            ])
+            self.assertEqual(result, {"added": 1, "updated": 1})
+            items = store.all()
+            existing = next(item for item in items if item["code"].casefold() == "ast-old")
+            self.assertEqual(existing["id"], "persisted")
+            self.assertEqual(existing["additionOrder"], before["additionOrder"])
+            self.assertEqual(existing["name"], "الاسم الأصلي")
+            self.assertEqual(existing["department"], "الإدارة الأصلية")
+            self.assertEqual(existing["location"], "موقع جديد")
+            self.assertEqual([item["additionOrder"] for item in items], [1, 2])
+            with self.assertRaises(ValueError):
+                store.upsert_many([sample(id="x-1", code="AST-X", name="X"), sample(id="x-2", code="ast-x", name="duplicate")])
+            self.assertEqual(len(store.all()), 2)
+            store.close()
+
+    def test_upsert_rejects_incomplete_rate_or_disposal_updates_atomically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = AssetStore(Path(directory) / "store.db")
+            original = sample(id="persisted", code="AST-OLD")
+            store.save(original)
+            with self.assertRaisesRegex(ValueError, "المعدل السنوي"):
+                store.upsert_many([{"code": "AST-OLD", "name": "أصل اختباري", "depreciationInputMode": "rate"}])
+            with self.assertRaisesRegex(ValueError, "بيانات الاستبعاد"):
+                store.upsert_many([{"code": "AST-OLD", "name": "أصل اختباري", "status": "disposed"}])
+            current = store.all()[0]
+            self.assertEqual(current.get("depreciationInputMode", "years"), original.get("depreciationInputMode", "years"))
+            self.assertEqual(current["status"], "active")
+            store.close()
+
+    def test_import_parser_classifies_existing_casefold_match_and_keeps_empty_updates_sparse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "partial.xlsx"
+            export_import_template(path)
+            workbook = load_workbook(path)
+            sheet = workbook["قالب الأصول"]
+            sheet.cell(2, 1, "ast-existing")
+            workbook.save(path)
+            batch = parse_import_file(path, existing_codes={"AST-EXISTING"})
+            self.assertEqual(batch["validCount"], 1, batch["issues"])
+            self.assertEqual(batch["addedCount"], 0)
+            self.assertEqual(batch["updatedCount"], 1)
+            self.assertEqual(batch["assets"][0]["importAction"], "update")
+            self.assertNotIn("name", batch["assets"][0])
+            self.assertNotIn("purchaseCost", batch["assets"][0])
+
+    def test_import_preview_rejects_invalid_merged_rate_and_disposal_states(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "partial.xlsx"
+            existing = sample(id="existing", code="AST-OLD")
+            for changed_fields, expected_message in (
+                ({"depreciationInputMode": "rate"}, "المعدل السنوي"),
+                ({"status": "مستبعد"}, "بيانات الاستبعاد"),
+            ):
+                export_import_template(path)
+                workbook = load_workbook(path)
+                self._write_template_row(workbook["قالب الأصول"], 2, {"code": "AST-OLD", **changed_fields})
+                workbook.save(path)
+                batch = parse_import_file(path, {"AST-OLD"}, existing_assets=[existing])
+                self.assertEqual(batch["validCount"], 0)
+                self.assertIn(expected_message, batch["issues"][0]["reason"])
+
+    def test_delete_all_is_transactional_and_does_not_delete_shared_attachment_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AssetStore(root / "store.db")
+            attachments = root / "attachments"
+            attachments.mkdir()
+            shared_path = "attachments/" + "a" * 32 + ".pdf"
+            unique_path = "attachments/" + "b" * 32 + ".pdf"
+            shared_file, unique_file = root / shared_path, root / unique_path
+            shared_file.write_bytes(b"shared")
+            unique_file.write_bytes(b"unique")
+            store.save(sample(id="first", code="AST-1", attachments=[{"path": shared_path, "name": "shared.pdf"}]))
+            store.save(sample(id="second", code="AST-2", attachments=[{"path": shared_path, "name": "shared.pdf"}, {"path": unique_path, "name": "unique.pdf"}]))
+
+            self.assertEqual(store.delete_all(), 2)
+            self.assertEqual(store.all(), [])
+            self.assertTrue(shared_file.exists())
+            self.assertFalse(unique_file.exists())
+            self.assertEqual(store.delete_all(), 0)
+            store.close()
+
+    def test_delete_all_never_deletes_an_out_of_app_attachment_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app_dir = root / "app-data"
+            app_dir.mkdir()
+            outside = root / "keep-this.pdf"
+            outside.write_bytes(b"outside")
+            store = AssetStore(app_dir / "store.db")
+            import json
+            payload = sample(id="unsafe", code="AST-UNSAFE", attachments=[{"path": str(outside), "name": "keep-this.pdf"}])
+            store.conn.execute(
+                "INSERT INTO assets(id,code,name,payload,updated_at,addition_order) VALUES(?,?,?,?,?,?)",
+                (payload["id"], payload["code"], payload["name"], json.dumps(payload), "2024-01-01T00:00:00", 1),
+            )
+            store.conn.commit()
+            self.assertEqual(store.delete_all(), 1)
+            self.assertTrue(outside.exists())
+            store.close()
 
 
 if __name__ == "__main__":

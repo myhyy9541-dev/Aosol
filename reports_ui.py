@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import tkinter as tk
+import tempfile
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -11,7 +13,7 @@ from aosol_excel import CUSTOM_DETAIL_FIELDS, export_custom_period_workbook, exp
 from aosol_reports import build_asset_report, report_view
 from aosol_report_templates import (
     DATE_MODES, SECTION_KEYS, TEMPLATE_SETTING_KEY, decode_report_templates,
-    period_bounds, remove_report_template,
+    apply_report_layout, period_bounds, remove_report_template, validate_report_layout,
     upsert_report_template,
 )
 from ui_components import ScrollableFrame
@@ -25,6 +27,245 @@ BG = "#f3f6fa"
 WHITE = "#ffffff"
 BORDER = "#e2e8f0"
 MONTH_NAMES = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def _empty_report_layout() -> dict[str, Any]:
+    return {"wrap_text": False, "sheets": {}}
+
+
+def _apply_layout_to_xlsx(path: str | Path, layout: dict[str, Any]) -> None:
+    """Post-process an app-generated workbook; source asset data is never opened for writing."""
+    clean = validate_report_layout(layout)
+    if clean is None:
+        raise ValueError("تخطيط التقرير غير صالح.")
+    if not clean["wrap_text"] and not any(settings["columns"] or settings["rows"] for settings in clean["sheets"].values()):
+        return
+    from openpyxl import load_workbook
+    workbook = load_workbook(path)
+    apply_report_layout(workbook, clean)
+    workbook.save(path)
+
+
+class ReportPreviewDialog(tk.Toplevel):
+    """Editable, non-destructive preview of workbook cells and Excel layout controls."""
+
+    def __init__(self, parent: tk.Misc, workbook_path: str | Path, layout: dict[str, Any], on_change: Any, decimals: int = 2):
+        super().__init__(parent)
+        from openpyxl import load_workbook
+        self.workbook = load_workbook(workbook_path, data_only=True, read_only=False)
+        self.layout = deepcopy(validate_report_layout(layout) or _empty_report_layout())
+        self.on_change = on_change
+        self.decimals = max(0, min(8, int(decimals)))
+        self.title("معاينة تخطيط تقرير Excel")
+        self.geometry("1050x650")
+        self.minsize(760, 480)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.sheet_var = tk.StringVar(value=self.workbook.sheetnames[0] if self.workbook.sheetnames else "")
+        self.column_var = tk.StringVar()
+        self.width_var = tk.StringVar(value="18")
+        self.height_var = tk.StringVar(value="20")
+        self.rows_var = tk.StringVar()
+        self.wrap_var = tk.BooleanVar(value=self.layout["wrap_text"])
+        self._previous_grab = self.grab_current()
+        self._layout()
+        self._load_sheet()
+        self.grab_set()
+
+    def _layout(self) -> None:
+        bar = tk.Frame(self, bg=WHITE, padx=10, pady=8)
+        bar.pack(fill="x")
+        tk.Label(bar, text="الورقة", bg=WHITE, fg=NAVY, font=("Tahoma", 9, "bold")).pack(side="right", padx=5)
+        self.sheet_combo = ttk.Combobox(bar, textvariable=self.sheet_var, values=self.workbook.sheetnames, state="readonly", width=22, justify="right")
+        self.sheet_combo.pack(side="right", padx=4)
+        self.sheet_combo.bind("<<ComboboxSelected>>", lambda _event: self._load_sheet())
+        tk.Checkbutton(bar, text="تفعيل التفاف النص في المصنف", variable=self.wrap_var, command=self._wrap_changed,
+                       bg=WHITE, fg=INK, activebackground=WHITE, font=("Tahoma", 9)).pack(side="right", padx=10)
+        controls = tk.Frame(self, bg=BG, padx=8, pady=7)
+        controls.pack(fill="x")
+        tk.Label(controls, text="عرض العمود", bg=BG, fg=NAVY, font=("Tahoma", 9, "bold")).pack(side="right", padx=4)
+        self.column_combo = ttk.Combobox(controls, textvariable=self.column_var, state="readonly", width=7)
+        self.column_combo.pack(side="right", padx=3)
+        self.column_combo.bind("<<ComboboxSelected>>", lambda _event: self._read_column_width())
+        width_spin = ttk.Spinbox(controls, from_=1, to=255, increment=1, textvariable=self.width_var, width=7, command=self._set_column_width)
+        width_spin.pack(side="right", padx=3)
+        width_spin.bind("<Return>", lambda _event: self._set_column_width())
+        width_spin.bind("<FocusOut>", lambda _event: self._set_column_width())
+        self._button(controls, "−", lambda: self._bump_width(-2)).pack(side="right", padx=2)
+        self._button(controls, "+", lambda: self._bump_width(2)).pack(side="right", padx=2)
+        tk.Label(controls, text="ارتفاع الصفوف المحددة", bg=BG, fg=NAVY, font=("Tahoma", 9, "bold")).pack(side="right", padx=(16, 4))
+        height_spin = ttk.Spinbox(controls, from_=1, to=409.5, increment=1, textvariable=self.height_var, width=7, command=self._set_row_height)
+        height_spin.pack(side="right", padx=3)
+        height_spin.bind("<Return>", lambda _event: self._set_row_height())
+        height_spin.bind("<FocusOut>", lambda _event: self._set_row_height())
+        self._button(controls, "−", lambda: self._bump_height(-3)).pack(side="right", padx=2)
+        self._button(controls, "+", lambda: self._bump_height(3)).pack(side="right", padx=2)
+        tk.Label(controls, text="صفوف (مثل 6,8 أو 10-14) أو حددها من المعاينة:", bg=BG, fg=MUTED, font=("Tahoma", 8)).pack(side="left", padx=(6, 2))
+        tk.Entry(controls, textvariable=self.rows_var, width=14).pack(side="left", padx=2)
+        table = tk.Frame(self, bg=WHITE)
+        table.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.tree = ttk.Treeview(table, show="headings", selectmode="extended")
+        self.tree.configure(style="ReportPreview.Treeview")
+        ttk.Style(self).configure("ReportPreview.Treeview", rowheight=27)
+        vs = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        hs = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        self.tree.pack(side="top", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        hs.pack(side="bottom", fill="x")
+        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._selection_changed())
+        self.tree.bind("<ButtonRelease-1>", lambda _event: self._selection_changed())
+        self._button(self, "حفظ التخطيط وإغلاق المعاينة", self.close, primary=True).pack(side="left", padx=12, pady=(0, 10))
+
+    def _button(self, parent: tk.Widget, text: str, command: Any, primary: bool = False) -> tk.Button:
+        return tk.Button(parent, text=text, command=command, bg=TEAL if primary else WHITE, fg=WHITE if primary else NAVY,
+                         activebackground="#0e8d84" if primary else "#edf3f8", font=("Tahoma", 9, "bold"),
+                         relief="flat", bd=0, padx=10, pady=5, cursor="hand2")
+
+    def _settings(self) -> dict[str, Any]:
+        return self.layout["sheets"].setdefault(self.sheet_var.get(), {"columns": {}, "rows": {}})
+
+    def _load_sheet(self) -> None:
+        from openpyxl.utils import get_column_letter
+        sheet = self.workbook[self.sheet_var.get()]
+        columns = [get_column_letter(index) for index in range(1, max(1, sheet.max_column) + 1)]
+        self.column_combo.configure(values=columns)
+        if columns:
+            self.column_var.set(columns[0])
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        tree_columns = [f"c{index}" for index in range(1, len(columns) + 1)]
+        self.tree.configure(columns=tree_columns)
+        settings = self._settings()
+        for index, letter in enumerate(columns, 1):
+            self.tree.heading(f"c{index}", text=letter, anchor="e")
+            width = settings["columns"].get(letter, sheet.column_dimensions[letter].width or 18)
+            self.tree.column(f"c{index}", width=max(55, min(420, int(float(width) * 7))), minwidth=45, anchor="e", stretch=False)
+        for row_index in range(1, min(sheet.max_row, 250) + 1):
+            values = [sheet.cell(row_index, col).value for col in range(1, len(columns) + 1)]
+            display = ["" if value is None else (f"{value:,.{self.decimals}f}" if isinstance(value, float) else str(value)) for value in values]
+            self.tree.insert("", "end", iid=str(row_index), values=display)
+        self._read_column_width()
+        self._read_row_height()
+
+    def _read_column_width(self) -> None:
+        letter = self.column_var.get()
+        if letter:
+            sheet = self.workbook[self.sheet_var.get()]
+            self.width_var.set(str(self._settings()["columns"].get(letter, sheet.column_dimensions[letter].width or 18)))
+
+    def _set_column_width(self) -> None:
+        try:
+            width = min(255.0, max(1.0, float(self.width_var.get())))
+        except ValueError:
+            return
+        letter = self.column_var.get()
+        if not letter:
+            return
+        from openpyxl.utils import column_index_from_string
+        self.width_var.set(str(width))
+        self._settings()["columns"][letter] = width
+        self.tree.column(f"c{column_index_from_string(letter)}", width=max(55, min(420, int(width * 7))))
+        self._notify()
+
+    def _bump_width(self, amount: float) -> None:
+        self._read_column_width()
+        try:
+            self.width_var.set(str(min(255, max(1, float(self.width_var.get()) + amount))))
+        except ValueError:
+            self.width_var.set("18")
+        self._set_column_width()
+
+    def _selected_rows(self) -> list[int]:
+        targets = self.rows_var.get().strip()
+        if targets:
+            rows: set[int] = set()
+            for part in targets.split(","):
+                token = part.strip()
+                if "-" in token:
+                    pieces = token.split("-", 1)
+                    if len(pieces) != 2 or not all(piece.strip().isdigit() for piece in pieces):
+                        raise ValueError("اكتب أرقام الصفوف مثل 6,8 أو نطاقًا مثل 10-14.")
+                    start, end = (int(piece.strip()) for piece in pieces)
+                    if start > end:
+                        start, end = end, start
+                    rows.update(range(start, end + 1))
+                elif token.isdigit():
+                    rows.add(int(token))
+                else:
+                    raise ValueError("اكتب أرقام الصفوف مثل 6,8 أو نطاقًا مثل 10-14.")
+            if not rows or min(rows) < 1 or max(rows) > 1048576:
+                raise ValueError("رقم الصف يجب أن يكون بين 1 و1,048,576.")
+            return sorted(rows)
+        selected = [int(item) for item in self.tree.selection() if str(item).isdigit()]
+        if not selected and self.tree.focus().isdigit():
+            selected = [int(self.tree.focus())]
+        return selected
+
+    def _selection_changed(self) -> None:
+        selected = [int(item) for item in self.tree.selection() if str(item).isdigit()]
+        if selected:
+            self.rows_var.set(",".join(str(row) for row in selected))
+        self._read_row_height()
+
+    def _read_row_height(self) -> None:
+        try:
+            rows = self._selected_rows()
+        except ValueError:
+            return
+        if rows:
+            sheet = self.workbook[self.sheet_var.get()]
+            value = self._settings()["rows"].get(str(rows[0]), sheet.row_dimensions[rows[0]].height or 20)
+            self.height_var.set(str(value))
+            ttk.Style(self).configure("ReportPreview.Treeview", rowheight=max(16, min(120, int(float(value) * 4 / 3))))
+
+    def _set_row_height(self) -> None:
+        try:
+            rows = self._selected_rows()
+        except ValueError as exc:
+            messagebox.showerror("صفوف غير صالحة", str(exc), parent=self)
+            return
+        if not rows:
+            return
+        try:
+            height = min(409.5, max(1.0, float(self.height_var.get())))
+        except ValueError:
+            return
+        self.height_var.set(str(height))
+        for row in rows:
+            self._settings()["rows"][str(row)] = height
+        ttk.Style(self).configure("ReportPreview.Treeview", rowheight=max(16, min(120, int(height * 4 / 3))))
+        self._notify()
+
+    def _bump_height(self, amount: float) -> None:
+        self._read_row_height()
+        try:
+            self.height_var.set(str(min(409.5, max(1, float(self.height_var.get()) + amount))))
+        except ValueError:
+            self.height_var.set("20")
+        self._set_row_height()
+
+    def _wrap_changed(self) -> None:
+        self.layout["wrap_text"] = bool(self.wrap_var.get())
+        self._notify()
+
+    def _notify(self) -> None:
+        self.on_change(deepcopy(self.layout))
+
+    def close(self) -> None:
+        self._notify()
+        self.workbook.close()
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        if self._previous_grab is not None:
+            try:
+                self._previous_grab.grab_set()
+            except tk.TclError:
+                pass
+        self.destroy()
 
 
 def _quick_period_controls(parent: tk.Widget, mode_var: tk.StringVar, month_var: tk.StringVar,
@@ -58,12 +299,13 @@ def _quick_period_controls(parent: tk.Widget, mode_var: tk.StringVar, month_var:
 class ReportsDialog(tk.Toplevel):
     REPORT_KINDS = ["حركة الأصول للفترة", "الإهلاك للفترة", "حسب الحساب", "حسب التصنيف", "حسب الإدارة", "الاستبعادات"]
 
-    def __init__(self, parent: tk.Misc, assets: list[dict[str, Any]], company: str, currency: str):
+    def __init__(self, parent: tk.Misc, assets: list[dict[str, Any]], company: str, currency: str, decimals: int = 2):
         super().__init__(parent)
         self.parent = parent
         self.assets = assets
         self.company = company
         self.currency = currency
+        self.decimals = decimals
         self.title("Aosol | مركز التقارير")
         screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
         width, height = min(1280, max(900, screen_width - 48)), min(800, max(480, screen_height - 96))
@@ -82,6 +324,7 @@ class ReportsDialog(tk.Toplevel):
         self.status_var = tk.StringVar(value="الكل")
         self.query_var = tk.StringVar()
         self.report: dict[str, Any] | None = None
+        self.report_layout = _empty_report_layout()
         self._layout()
         self.generate()
 
@@ -127,6 +370,7 @@ class ReportsDialog(tk.Toplevel):
         search_entry.pack(ipady=4)
         search_entry.bind("<Return>", lambda _event: self.generate())
         self._button(row2, "تحديث التقرير", self.generate, primary=True).pack(side="left", padx=5, pady=5)
+        self._button(row2, "معاينة التخطيط", self.preview).pack(side="left", padx=5, pady=5)
         self._button(row2, "تصدير Excel / CSV", self.export).pack(side="left", padx=5, pady=5)
         self._button(row2, "Excel مخصص للفترة", self.custom_export).pack(side="left", padx=5, pady=5)
         self.kpi_frame = tk.Frame(page, bg=BG)
@@ -198,7 +442,7 @@ class ReportsDialog(tk.Toplevel):
             tag = "odd" if row_index % 2 else ""
             if any(isinstance(value, (int, float)) and value < 0 for value in values):
                 tag = "negative"
-            display = [f"{value:,.2f}" if isinstance(value, float) else value for value in values]
+            display = [f"{value:,.{self.decimals}f}" if isinstance(value, float) else value for value in values]
             self.tree.insert("", "end", values=display, tags=(tag,) if tag else ())
         if self.report["notes"]:
             self.note_label.config(text="تنبيه محاسبي: " + " | ".join(self.report["notes"]))
@@ -212,10 +456,10 @@ class ReportsDialog(tk.Toplevel):
         totals = self.report["totals"]
         items = [
             ("الأصول", f"{totals['assetCount']:,}", TEAL),
-            ("الإضافات", f"{totals['additions']:,.2f}", "#4c78a8"),
-            ("إهلاك الفترة", f"{totals['periodExpense']:,.2f}", GOLD),
-            ("صافي القيمة الدفترية", f"{totals['endingBookValue']:,.2f}", "#46a17d"),
-            ("ربح / (خسارة) الاستبعاد", f"{totals['gainLoss']:,.2f}", "#d17c52"),
+            ("الإضافات", f"{totals['additions']:,.{self.decimals}f}", "#4c78a8"),
+            ("إهلاك الفترة", f"{totals['periodExpense']:,.{self.decimals}f}", GOLD),
+            ("صافي القيمة الدفترية", f"{totals['endingBookValue']:,.{self.decimals}f}", "#46a17d"),
+            ("ربح / (خسارة) الاستبعاد", f"{totals['gainLoss']:,.{self.decimals}f}", "#d17c52"),
         ]
         for title, value, accent in items:
             card = tk.Frame(self.kpi_frame, bg=WHITE, highlightbackground=BORDER, highlightthickness=1)
@@ -234,12 +478,31 @@ class ReportsDialog(tk.Toplevel):
             return
         try:
             if Path(path).suffix.lower() == ".csv":
-                export_report_csv(path, self.report, self.kind_var.get())
+                export_report_csv(path, self.report, self.kind_var.get(), decimals=self.decimals)
             else:
-                export_report_workbook(path, self.report, self.company, self.currency, self.kind_var.get())
+                export_report_workbook(path, self.report, self.company, self.currency, self.kind_var.get(), decimals=self.decimals)
+                _apply_layout_to_xlsx(path, self.report_layout)
             messagebox.showinfo("تم التصدير", f"تم حفظ التقرير:\n{path}", parent=self)
         except Exception as exc:
             messagebox.showerror("تعذر التصدير", str(exc), parent=self)
+
+    def preview(self) -> None:
+        if not self.report:
+            return
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as stream:
+                temporary = stream.name
+            export_report_workbook(temporary, self.report, self.company, self.currency, self.kind_var.get(), decimals=self.decimals)
+            ReportPreviewDialog(self, temporary, self.report_layout, self._set_report_layout, decimals=self.decimals)
+        except Exception as exc:
+            messagebox.showerror("تعذر فتح المعاينة", str(exc), parent=self)
+        finally:
+            if temporary:
+                Path(temporary).unlink(missing_ok=True)
+
+    def _set_report_layout(self, layout: dict[str, Any]) -> None:
+        self.report_layout = deepcopy(layout)
 
     def custom_export(self) -> None:
         if not self.report:
@@ -247,7 +510,7 @@ class ReportsDialog(tk.Toplevel):
         CustomExcelDialog(self, self.assets, self.report, self.company, self.currency, {
             "category": self.category_var.get(), "department": self.department_var.get(),
             "status": self.status_var.get(), "query": self.query_var.get(),
-        })
+        }, decimals=self.decimals)
 
 
 class CustomExcelDialog(tk.Toplevel):
@@ -257,10 +520,11 @@ class CustomExcelDialog(tk.Toplevel):
         "gainLoss", "endingBookValue", "inputBasisLabel", "annualDepreciationRate",
     }
 
-    def __init__(self, parent: ReportsDialog, assets: list[dict[str, Any]], report: dict[str, Any], company: str, currency: str, filters: dict[str, str]):
+    def __init__(self, parent: ReportsDialog, assets: list[dict[str, Any]], report: dict[str, Any], company: str, currency: str, filters: dict[str, str], decimals: int = 2):
         super().__init__(parent)
         self.parent, self.assets, self.report = parent, assets, report
         self.company, self.currency, self.filters = company, currency, filters
+        self.decimals = decimals
         self.store = getattr(getattr(parent, "parent", None), "store", None)
         self.template_columns = {key for key, _label in CUSTOM_DETAIL_FIELDS}
         self.title("Aosol | إعداد تقرير Excel مخصص")
@@ -291,6 +555,7 @@ class CustomExcelDialog(tk.Toplevel):
         }
         self.column_vars = {key: tk.BooleanVar(value=key in self.DEFAULT_COLUMNS) for key, _label in CUSTOM_DETAIL_FIELDS}
         self.template_var = tk.StringVar()
+        self.report_layout = _empty_report_layout()
         category, department, query = filters.get("category", "الكل"), filters.get("department", "الكل"), filters.get("query", "").strip().casefold()
         self.rows = [
             asset for asset in assets
@@ -387,6 +652,7 @@ class CustomExcelDialog(tk.Toplevel):
 
         footer = tk.Frame(self, bg=WHITE, highlightbackground=BORDER, highlightthickness=1)
         footer.pack(fill="x", side="bottom")
+        self._button(footer, "معاينة التخطيط", self.preview).pack(side="left", padx=5, pady=9)
         self._button(footer, "إنشاء ملف Excel", self.export, primary=True).pack(side="left", padx=12, pady=9)
         self._button(footer, "إغلاق", self.destroy).pack(side="left", padx=4, pady=9)
 
@@ -423,6 +689,7 @@ class CustomExcelDialog(tk.Toplevel):
             "month": int(self.period_month_var.get()) if mode == "monthly" else None,
             "from_date": start.isoformat(),
             "to_date": end.isoformat(),
+            "layout": deepcopy(self.report_layout),
         }
 
     def save_template(self) -> None:
@@ -455,6 +722,7 @@ class CustomExcelDialog(tk.Toplevel):
             self.granularity_var.set(template["granularity"])
             self.orientation_var.set(template["orientation"])
             self.total_var.set(template["include_detail_total"])
+            self.report_layout = deepcopy(template.get("layout", _empty_report_layout()))
             for key in SECTION_KEYS:
                 self.section_vars[key].set(template["sections"][key])
             chosen = set(template["columns"])
@@ -513,37 +781,68 @@ class CustomExcelDialog(tk.Toplevel):
         else:
             tk.Entry(box, textvariable=variable, justify="right", width=width, font=("Tahoma", 9), relief="solid", bd=1).pack(ipady=4)
 
+    def _export_settings(self) -> dict[str, Any]:
+        start, end = date.fromisoformat(self.from_var.get().strip()), date.fromisoformat(self.to_var.get().strip())
+        if start > end:
+            raise ValueError("تاريخ البداية يجب ألا يتجاوز تاريخ النهاية.")
+        selected_indices = self.asset_list.curselection()
+        if not selected_indices:
+            raise ValueError("حدد أصلًا واحدًا على الأقل.")
+        chosen_columns = [key for key, _label in CUSTOM_DETAIL_FIELDS if self.column_vars[key].get()]
+        options = {key: variable.get() for key, variable in self.section_vars.items()}
+        if not any(options.values()):
+            raise ValueError("حدد ورقة واحدة على الأقل.")
+        if options["include_details"] and not chosen_columns:
+            raise ValueError("حدد عمودًا واحدًا على الأقل لتفاصيل الأصول.")
+        orientation = self.orientation_var.get()
+        orientation = "landscape" if orientation == "أفقي" else "portrait" if orientation == "عمودي" else orientation
+        return {
+            "start": start, "end": end,
+            "selected_codes": {self.asset_codes[index] for index in selected_indices},
+            "columns": chosen_columns, "options": options, "orientation": orientation,
+            "granularity": "الفترة كاملة" if self.granularity_var.get() == "مخصص" else self.granularity_var.get(),
+        }
+
+    def _generate_custom_workbook(self, path: str | Path, settings: dict[str, Any]) -> None:
+        export_custom_period_workbook(
+            path, self.assets, self.company, self.currency, settings["start"], settings["end"],
+            granularity=settings["granularity"], selected_codes=settings["selected_codes"],
+            columns=settings["columns"], include_detail_total=self.total_var.get(),
+            orientation=settings["orientation"], filters=self.filters, **settings["options"],
+            decimals=self.decimals,
+        )
+
+    def preview(self) -> None:
+        temporary = None
+        try:
+            settings = self._export_settings()
+            with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as stream:
+                temporary = stream.name
+            self._generate_custom_workbook(temporary, settings)
+            ReportPreviewDialog(self, temporary, self.report_layout, self._set_report_layout, decimals=self.decimals)
+        except Exception as exc:
+            messagebox.showerror("تعذر فتح المعاينة", str(exc), parent=self)
+        finally:
+            if temporary:
+                Path(temporary).unlink(missing_ok=True)
+
+    def _set_report_layout(self, layout: dict[str, Any]) -> None:
+        self.report_layout = deepcopy(layout)
+
     def export(self) -> None:
         try:
-            start, end = date.fromisoformat(self.from_var.get().strip()), date.fromisoformat(self.to_var.get().strip())
-            if start > end:
-                raise ValueError("تاريخ البداية يجب ألا يتجاوز تاريخ النهاية.")
-            selected_indices = self.asset_list.curselection()
-            if not selected_indices:
-                raise ValueError("حدد أصلًا واحدًا على الأقل.")
-            selected_codes = {self.asset_codes[index] for index in selected_indices}
-            chosen_columns = [key for key, _label in CUSTOM_DETAIL_FIELDS if self.column_vars[key].get()]
-            options = {key: variable.get() for key, variable in self.section_vars.items()}
-            if not any(options.values()):
-                raise ValueError("حدد ورقة واحدة على الأقل.")
-            if options["include_details"] and not chosen_columns:
-                raise ValueError("حدد عمودًا واحدًا على الأقل لتفاصيل الأصول.")
+            settings = self._export_settings()
         except Exception as exc:
             messagebox.showerror("راجع إعدادات التقرير", str(exc), parent=self)
             return
+        start, end = settings["start"], settings["end"]
         mode_label = self.granularity_var.get().replace(" ", "_")
         path = filedialog.asksaveasfilename(parent=self, title="حفظ تقرير Excel المخصص", defaultextension=".xlsx", initialfile=f"تقرير_{mode_label}_{start.isoformat()}_{end.isoformat()}.xlsx", filetypes=[("Excel Workbook", "*.xlsx")])
         if not path:
             return
-        orientation = self.orientation_var.get()
-        orientation = "landscape" if orientation == "أفقي" else "portrait" if orientation == "عمودي" else orientation
         try:
-            export_custom_period_workbook(
-                path, self.assets, self.company, self.currency, start, end,
-                granularity="الفترة كاملة" if self.granularity_var.get() == "مخصص" else self.granularity_var.get(), selected_codes=selected_codes,
-                columns=chosen_columns, include_detail_total=self.total_var.get(),
-                orientation=orientation, filters=self.filters, **options,
-            )
+            self._generate_custom_workbook(path, settings)
+            _apply_layout_to_xlsx(path, self.report_layout)
             messagebox.showinfo("اكتمل التصدير", f"تم إنشاء تقرير Excel بنجاح:\n{path}", parent=self)
             self.destroy()
         except Exception as exc:

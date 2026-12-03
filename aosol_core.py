@@ -194,6 +194,52 @@ def depreciation_schedule(asset: dict[str, Any]) -> list[dict[str, float | int |
     return rows
 
 
+def validate_imported_asset_state(asset: dict[str, Any]) -> None:
+    """Reject incomplete merged depreciation/disposal states before an import is committed."""
+    method = asset.get("depreciationMethod", "straight_line")
+    if method not in METHODS:
+        raise ValueError("طريقة الإهلاك في السجل النهائي غير معروفة.")
+    if method == "straight_line":
+        mode = asset.get("depreciationInputMode", "years")
+        if mode not in ("years", "rate"):
+            raise ValueError("أساس إدخال الإهلاك في السجل النهائي غير صالح.")
+        if mode == "rate":
+            if not asset.get("annualDepreciationRate"):
+                raise ValueError("المعدل السنوي مطلوب عند تحديث أساس الإهلاك إلى rate.")
+            # This also validates the rate range and financial schedule boundary.
+            depreciation_schedule(asset)
+        else:
+            try:
+                life = float(asset.get("usefulLifeYears"))
+            except (TypeError, ValueError):
+                raise ValueError("العمر الإنتاجي مطلوب عند استخدام أساس years.") from None
+            if not math.isfinite(life) or life < 1 or not life.is_integer():
+                raise ValueError("العمر الإنتاجي يجب أن يكون عددًا صحيحًا لا يقل عن سنة.")
+    else:
+        try:
+            life = float(asset.get("usefulLifeYears"))
+        except (TypeError, ValueError):
+            raise ValueError("العمر الإنتاجي مطلوب لطريقة الإهلاك المحددة.") from None
+        if not math.isfinite(life) or life < 1 or not life.is_integer():
+            raise ValueError("العمر الإنتاجي يجب أن يكون عددًا صحيحًا لا يقل عن سنة.")
+
+    if asset.get("status") == "disposed":
+        disposal = asset.get("disposal")
+        if not isinstance(disposal, dict):
+            raise ValueError("بيانات الاستبعاد مطلوبة عند جعل حالة الأصل مستبعدًا.")
+        try:
+            date.fromisoformat(str(disposal.get("disposalDate", ""))[:10])
+        except ValueError:
+            raise ValueError("تاريخ الاستبعاد مطلوب ويجب أن يكون صالحًا.") from None
+        for field, label in (("salePrice", "متحصلات الاستبعاد"), ("disposalCosts", "تكاليف الاستبعاد"), ("bookValueAtDisposal", "القيمة الدفترية عند الاستبعاد"), ("accumulatedAtDisposal", "مجمع الإهلاك عند الاستبعاد")):
+            try:
+                value = float(disposal[field])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"{label} مطلوبة ضمن بيانات الاستبعاد.") from None
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{label} يجب أن تكون قيمة رقمية غير سالبة.")
+
+
 def valuation(asset: dict[str, Any], as_of: date | None = None) -> dict[str, float]:
     as_of = as_of or date.today()
     cost = money(asset.get("purchaseCost")) + money(asset.get("additionalCosts"))
@@ -253,6 +299,15 @@ class AssetStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(assets)")}
+        if "addition_order" not in columns:
+            self.conn.execute("ALTER TABLE assets ADD COLUMN addition_order INTEGER")
+        # Legacy SQLite rowids reflect the order records were inserted. Persist that
+        # order once so subsequent updates/deletions never reshuffle the register.
+        legacy_rows = self.conn.execute("SELECT id FROM assets WHERE addition_order IS NULL ORDER BY rowid").fetchall()
+        next_order = self.conn.execute("SELECT COALESCE(MAX(addition_order), 0) + 1 FROM assets").fetchone()[0]
+        for offset, row in enumerate(legacy_rows):
+            self.conn.execute("UPDATE assets SET addition_order=? WHERE id=?", (next_order + offset, row["id"]))
         self.conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.conn.commit()
         if self.get_setting("company_name") is None:
@@ -262,6 +317,8 @@ class AssetStore:
         for key in ("commercial_reg", "tax_number"):
             if self.get_setting(key) is None:
                 self.set_setting(key, "")
+        if self.get_setting("decimal_places") is None:
+            self.set_setting("decimal_places", "2")
         if self.get_setting("categories") is None:
             self.set_setting("categories", json.dumps(CATEGORIES, ensure_ascii=False))
 
@@ -329,7 +386,15 @@ class AssetStore:
         self.conn.close()
 
     def all(self) -> list[dict[str, Any]]:
-        return [json.loads(row["payload"]) for row in self.conn.execute("SELECT payload FROM assets ORDER BY name COLLATE NOCASE")]
+        assets = []
+        for row in self.conn.execute("SELECT payload, addition_order FROM assets ORDER BY addition_order, rowid"):
+            asset = json.loads(row["payload"])
+            asset["additionOrder"] = row["addition_order"]
+            assets.append(asset)
+        return assets
+
+    def _next_addition_order(self) -> int:
+        return int(self.conn.execute("SELECT COALESCE(MAX(addition_order), 0) + 1 FROM assets").fetchone()[0])
 
     def save(self, asset: dict[str, Any]) -> None:
         payload = dict(asset)
@@ -341,9 +406,11 @@ class AssetStore:
             raise ValueError("رمز الأصل واسمه مطلوبان")
         payload["code"], payload["name"] = code, name
         payload["attachments"] = validate_attachment_records(payload.get("attachments", []))
-        previous_row = self.conn.execute("SELECT payload FROM assets WHERE id=?", (payload["id"],)).fetchone()
+        previous_row = self.conn.execute("SELECT payload, addition_order FROM assets WHERE id=?", (payload["id"],)).fetchone()
         previous = json.loads(previous_row[0]) if previous_row else None
-        self.conn.execute("INSERT INTO assets(id,code,name,payload,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,payload=excluded.payload,updated_at=excluded.updated_at", (payload["id"], code, name, json.dumps(payload, ensure_ascii=False), payload["updatedAt"]))
+        addition_order = previous_row["addition_order"] if previous_row else self._next_addition_order()
+        payload["additionOrder"] = addition_order
+        self.conn.execute("INSERT INTO assets(id,code,name,payload,updated_at,addition_order) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,payload=excluded.payload,updated_at=excluded.updated_at", (payload["id"], code, name, json.dumps(payload, ensure_ascii=False), payload["updatedAt"], addition_order))
         self.conn.commit()
         if previous:
             cleanup_unreferenced_files(self.path.parent, previous.get("attachments", []), self.all())
@@ -357,19 +424,21 @@ class AssetStore:
         payload["name"] = str(payload.get("name", "")).strip()
         if not payload["code"] or not payload["name"]:
             raise ValueError("رمز الأصل واسمه مطلوبان")
-        previous_row = self.conn.execute("SELECT payload FROM assets WHERE id=?", (payload["id"],)).fetchone()
+        previous_row = self.conn.execute("SELECT payload, addition_order FROM assets WHERE id=?", (payload["id"],)).fetchone()
         previous = json.loads(previous_row[0]) if previous_row else None
         existing = validate_attachment_records(payload.get("attachments", []))
         if len(existing) + len(sources) > 2:
             raise ValueError("يمكن إرفاق ملفين كحد أقصى لكل أصل.")
         new_records, staged = stage_attachment_sources(self.path.parent, sources)
         payload["attachments"] = existing + new_records
+        addition_order = previous_row["addition_order"] if previous_row else self._next_addition_order()
+        payload["additionOrder"] = addition_order
         created: list[Path] = []
         try:
             self.conn.execute("BEGIN IMMEDIATE")
             self.conn.execute(
-                "INSERT INTO assets(id,code,name,payload,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,payload=excluded.payload,updated_at=excluded.updated_at",
-                (payload["id"], payload["code"], payload["name"], json.dumps(payload, ensure_ascii=False), payload["updatedAt"]),
+                "INSERT INTO assets(id,code,name,payload,updated_at,addition_order) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,payload=excluded.payload,updated_at=excluded.updated_at",
+                (payload["id"], payload["code"], payload["name"], json.dumps(payload, ensure_ascii=False), payload["updatedAt"], addition_order),
             )
             for stage, final in staged:
                 final.parent.mkdir(parents=True, exist_ok=True)
@@ -401,14 +470,84 @@ class AssetStore:
                 payload["name"] = str(payload.get("name", "")).strip()
                 if not payload["code"] or not payload["name"]:
                     raise ValueError("رمز الأصل واسمه مطلوبان")
+                payload["additionOrder"] = self._next_addition_order()
                 self.conn.execute(
-                    "INSERT INTO assets(id,code,name,payload,updated_at) VALUES(?,?,?,?,?)",
-                    (payload["id"], payload["code"], payload["name"], json.dumps(payload, ensure_ascii=False), payload["updatedAt"]),
+                    "INSERT INTO assets(id,code,name,payload,updated_at,addition_order) VALUES(?,?,?,?,?,?)",
+                    (payload["id"], payload["code"], payload["name"], json.dumps(payload, ensure_ascii=False), payload["updatedAt"], payload["additionOrder"]),
                 )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
+
+    def upsert_many(self, assets: list[dict[str, Any]]) -> dict[str, int]:
+        """Atomically add or merge assets by case-insensitive code.
+
+        Empty/omitted imported fields preserve existing values. New items receive
+        stable addition order; an existing item's ID and order remain unchanged.
+        """
+        added = updated = 0
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = self.conn.execute("SELECT id, code, payload, addition_order FROM assets").fetchall()
+            by_code = {str(row["code"]).strip().casefold(): row for row in rows}
+            seen: set[str] = set()
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    raise ValueError("بيانات الأصل المستورد غير صالحة.")
+                payload = dict(asset)
+                code = str(payload.get("code", "")).strip()
+                name = str(payload.get("name", "")).strip()
+                if not code:
+                    raise ValueError("رمز الأصل مطلوب")
+                normalized = code.casefold()
+                if normalized in seen:
+                    raise ValueError("رمز الأصل مكرر في دفعة الاستيراد.")
+                seen.add(normalized)
+                existing = by_code.get(normalized)
+                now = datetime.now().isoformat(timespec="seconds")
+                if existing:
+                    previous = json.loads(existing["payload"])
+                    merged = dict(previous)
+                    for key, value in payload.items():
+                        if key in {"id", "additionOrder", "sourceRow", "importAction", "createdAt"}:
+                            continue
+                        if value is None or value == "" or value == [] or value == {}:
+                            continue
+                        merged[key] = value
+                    merged["id"] = existing["id"]
+                    merged["code"] = code
+                    if not str(merged.get("name", "")).strip():
+                        raise ValueError("اسم الأصل مطلوب")
+                    merged["updatedAt"] = now
+                    merged["additionOrder"] = existing["addition_order"]
+                    merged["attachments"] = validate_attachment_records(merged.get("attachments", []))
+                    validate_imported_asset_state(merged)
+                    self.conn.execute("UPDATE assets SET code=?, name=?, payload=?, updated_at=? WHERE id=?", (code, merged["name"], json.dumps(merged, ensure_ascii=False), now, existing["id"]))
+                    by_code[normalized] = {**dict(existing), "code": code, "payload": json.dumps(merged, ensure_ascii=False)}
+                    updated += 1
+                else:
+                    if not name:
+                        raise ValueError("اسم الأصل مطلوب")
+                    payload.pop("importAction", None)
+                    payload.pop("sourceRow", None)
+                    payload.setdefault("id", str(uuid.uuid4()))
+                    payload["code"], payload["name"] = code, name
+                    payload["updatedAt"] = now
+                    payload.setdefault("createdAt", now)
+                    payload.setdefault("attachments", [])
+                    payload["attachments"] = validate_attachment_records(payload["attachments"])
+                    validate_imported_asset_state(payload)
+                    payload["additionOrder"] = self._next_addition_order()
+                    self.conn.execute("INSERT INTO assets(id,code,name,payload,updated_at,addition_order) VALUES(?,?,?,?,?,?)", (payload["id"], code, name, json.dumps(payload, ensure_ascii=False), now, payload["additionOrder"]))
+                    row = self.conn.execute("SELECT id, code, payload, addition_order FROM assets WHERE id=?", (payload["id"],)).fetchone()
+                    by_code[normalized] = row
+                    added += 1
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"added": added, "updated": updated}
 
     def delete(self, asset_id: str) -> None:
         row = self.conn.execute("SELECT payload FROM assets WHERE id=?", (asset_id,)).fetchone()
@@ -417,6 +556,31 @@ class AssetStore:
         self.conn.commit()
         if previous:
             cleanup_unreferenced_files(self.path.parent, previous.get("attachments", []), self.all())
+
+    def delete_all(self) -> int:
+        """Delete all assets transactionally and clean only uniquely referenced local attachments."""
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = self.conn.execute("SELECT payload FROM assets").fetchall()
+            assets = [json.loads(row["payload"]) for row in rows]
+            self.conn.execute("DELETE FROM assets")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        counts: dict[str, int] = {}
+        metadata_is_safe = True
+        for asset in assets:
+            try:
+                for record in validate_attachment_records(asset.get("attachments", [])):
+                    counts[record["path"]] = counts.get(record["path"], 0) + 1
+            except (TypeError, ValueError):
+                metadata_is_safe = False
+        if not metadata_is_safe:
+            return len(assets)
+        candidates = [{"path": path} for path, count in counts.items() if count == 1]
+        cleanup_unreferenced_files(self.path.parent, candidates, self.all())
+        return len(assets)
 
     def get_setting(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -430,7 +594,7 @@ class AssetStore:
         assets = self.all()
         return {
             "app": APP_NAME,
-            "version": "1.3",
+            "version": "1.4.0",
             "exportDate": datetime.now().isoformat(timespec="seconds"),
             "settings": {
                 "companyName": self.get_setting("company_name"),
@@ -438,6 +602,7 @@ class AssetStore:
                 "commercialReg": self.get_setting("commercial_reg"),
                 "taxNumber": self.get_setting("tax_number"),
                 "reportTemplates": self.get_setting("report_templates"),
+                "decimalPlaces": self.get_setting("decimal_places"),
             },
             "categories": self.get_categories(),
             "assets": assets,
@@ -499,9 +664,10 @@ class AssetStore:
                 payload.setdefault("id", str(uuid.uuid4()))
                 payload["code"], payload["name"] = code, str(payload["name"]).strip()
                 payload["updatedAt"] = datetime.now().isoformat(timespec="seconds")
+                payload["additionOrder"] = self._next_addition_order()
                 self.conn.execute(
-                    "INSERT INTO assets(id,code,name,payload,updated_at) VALUES(?,?,?,?,?)",
-                    (payload["id"], code, payload["name"], json.dumps(payload, ensure_ascii=False), payload["updatedAt"]),
+                    "INSERT INTO assets(id,code,name,payload,updated_at,addition_order) VALUES(?,?,?,?,?,?)",
+                    (payload["id"], code, payload["name"], json.dumps(payload, ensure_ascii=False), payload["updatedAt"], payload["additionOrder"]),
                 )
                 imported += 1
             for stage, final in staged:
@@ -510,7 +676,7 @@ class AssetStore:
                     raise FileExistsError("تعارض غير متوقع في اسم المرفق المستعاد.")
                 os.replace(stage, final)
                 created.append(final)
-            for key, value in (("company_name", settings.get("companyName")), ("currency", settings.get("currency")), ("commercial_reg", settings.get("commercialReg")), ("tax_number", settings.get("taxNumber")), ("report_templates", settings.get("reportTemplates"))):
+            for key, value in (("company_name", settings.get("companyName")), ("currency", settings.get("currency")), ("commercial_reg", settings.get("commercialReg")), ("tax_number", settings.get("taxNumber")), ("report_templates", settings.get("reportTemplates")), ("decimal_places", settings.get("decimalPlaces"))):
                 if value:
                     self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
             restored_categories = list(backup_categories if replace and backup_categories is not None else self.get_categories())
@@ -549,21 +715,29 @@ def demo_assets() -> list[dict[str, Any]]:
     return [{"id": str(uuid.uuid4()), "code": c, "name": n, "category": cat, "purchaseDate": pd, "inServiceDate": sd, "purchaseCost": cost, "additionalCosts": extra, "salvageValue": salvage, "usefulLifeYears": life, "depreciationMethod": method, "startDepreciationRule": "mid_month_15", "status": "active", "department": dept, "location": loc, "custodian": person, "createdAt": now, "updatedAt": now} for c, n, cat, pd, sd, cost, extra, salvage, life, method, dept, loc, person in examples]
 
 
-def export_csv(path: str | Path, assets: list[dict[str, Any]]) -> None:
+def export_csv(path: str | Path, assets: list[dict[str, Any]], decimals: int = 2) -> None:
+    decimals = max(0, min(8, int(decimals)))
     fields = ["code", "name", "category", "purchaseDate", "inServiceDate", "purchaseCost", "additionalCosts", "salvageValue", "depreciationInputMode", "annualDepreciationRate", "usefulLifeYears", "depreciationMethod", "department", "location", "custodian", "status", "notes"]
+    numeric_fields = {"purchaseCost", "additionalCosts", "salvageValue", "annualDepreciationRate"}
     with open(path, "w", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for asset in assets:
             row = {field: safe_spreadsheet_text(asset.get(field)) for field in fields}
+            for field in numeric_fields:
+                value = asset.get(field)
+                if value is not None and value != "":
+                    row[field] = f"{float(value):.{decimals}f}"
             row["depreciationInputMode"] = asset.get("depreciationInputMode", "years")
             writer.writerow(row)
 
 
-def export_xlsx(path: str | Path, assets: list[dict[str, Any]], currency: str) -> None:
+def export_xlsx(path: str | Path, assets: list[dict[str, Any]], currency: str, decimals: int = 2) -> None:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+    decimals = max(0, min(8, int(decimals)))
+    number_format = "#,##0" + ("." + "0" * decimals if decimals else "")
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "سجل الأصول"
@@ -587,7 +761,7 @@ def export_xlsx(path: str | Path, assets: list[dict[str, Any]], currency: str) -
             cell.font = Font(name="Arial", color="1B2A41")
             cell.alignment = Alignment(horizontal="right", vertical="center")
         for index in (6, 7, 8, 9):
-            row[index - 1].number_format = '#,##0.00'
+            row[index - 1].number_format = number_format
     for idx, width in enumerate([17, 38, 32, 16, 16, 20, 20, 22, 19, 16, 17, 14, 30, 29, 28, 24, 19], 1):
         sheet.column_dimensions[get_column_letter(idx)].width = width
     sheet.row_dimensions[1].height = 28

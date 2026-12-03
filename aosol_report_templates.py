@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import calendar
 import json
+import math
+import re
 from datetime import date
 from typing import Any, Mapping
 
@@ -15,6 +17,68 @@ SECTION_KEYS = (
     "include_overall", "include_periods", "include_details", "include_accounts",
     "include_categories", "include_departments",
 )
+
+
+def validate_report_layout(value: Any) -> dict[str, Any] | None:
+    """Validate per-sheet Excel widths/heights and wrap setting; None means invalid."""
+    if not isinstance(value, Mapping):
+        return None
+    wrap_text = value.get("wrap_text", False)
+    sheets_raw = value.get("sheets", {})
+    if not isinstance(wrap_text, bool) or not isinstance(sheets_raw, Mapping):
+        return None
+    sheets: dict[str, dict[str, dict[str, Any]]] = {}
+    for sheet_name, settings in sheets_raw.items():
+        if not isinstance(sheet_name, str) or not sheet_name.strip() or len(sheet_name) > 31 or not isinstance(settings, Mapping):
+            return None
+        columns_raw, rows_raw = settings.get("columns", {}), settings.get("rows", {})
+        if not isinstance(columns_raw, Mapping) or not isinstance(rows_raw, Mapping):
+            return None
+        columns: dict[str, float] = {}
+        for letter, width in columns_raw.items():
+            if not isinstance(letter, str) or not re.fullmatch(r"[A-Za-z]{1,3}", letter):
+                return None
+            normalized = letter.upper()
+            number = 0
+            for char in normalized:
+                number = number * 26 + ord(char) - 64
+            if number > 16384 or isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width) or not 1 <= width <= 255:
+                return None
+            columns[normalized] = float(width)
+        rows: dict[str, float] = {}
+        for index, height in rows_raw.items():
+            if isinstance(index, bool) or not str(index).isdigit() or not 1 <= int(index) <= 1048576:
+                return None
+            if isinstance(height, bool) or not isinstance(height, (int, float)) or not math.isfinite(height) or not 1 <= height <= 409.5:
+                return None
+            rows[str(int(index))] = float(height)
+        sheets[sheet_name] = {"columns": columns, "rows": rows}
+    return {"wrap_text": wrap_text, "sheets": sheets}
+
+
+def apply_report_layout(workbook: Any, layout: Any) -> dict[str, Any]:
+    """Apply a validated layout to an openpyxl workbook without changing cell values."""
+    clean = validate_report_layout(layout)
+    if clean is None:
+        raise ValueError("تخطيط التقرير غير صالح.")
+    from copy import copy
+    for sheet_name, settings in clean["sheets"].items():
+        if sheet_name not in workbook.sheetnames:
+            continue
+        sheet = workbook[sheet_name]
+        for letter, width in settings["columns"].items():
+            sheet.column_dimensions[letter].width = width
+        for index, height in settings["rows"].items():
+            sheet.row_dimensions[int(index)].height = height
+    if clean["wrap_text"]:
+        for sheet in workbook.worksheets:
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if cell.value is not None:
+                        alignment = copy(cell.alignment)
+                        alignment.wrap_text = True
+                        cell.alignment = alignment
+    return clean
 
 
 def period_bounds(mode: str, year: int, month: int | None = None) -> tuple[date, date]:
@@ -74,7 +138,7 @@ def validate_report_template(value: Any, valid_columns: set[str] | None = None) 
         return None
     if date_mode == "monthly" and month is None:
         return None
-    return {
+    result = {
         "granularity": granularity,
         "orientation": orientation,
         "sections": sections,
@@ -86,6 +150,12 @@ def validate_report_template(value: Any, valid_columns: set[str] | None = None) 
         "from_date": start.isoformat(),
         "to_date": end.isoformat(),
     }
+    if "layout" in value:
+        layout = validate_report_layout(value.get("layout"))
+        if layout is None:
+            return None
+        result["layout"] = layout
+    return result
 
 
 def decode_report_templates(raw: str | None, valid_columns: set[str] | None = None) -> dict[str, dict[str, Any]]:

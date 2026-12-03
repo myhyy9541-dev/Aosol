@@ -8,7 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from aosol_core import CATEGORIES, METHODS, STATUSES, money, normalize_categories, safe_spreadsheet_text, valuation
+from aosol_core import CATEGORIES, METHODS, STATUSES, money, normalize_categories, safe_spreadsheet_text, validate_imported_asset_state, valuation
 from aosol_reports import build_asset_report, period_ranges, report_view
 
 NAVY = "13233A"
@@ -221,13 +221,24 @@ def _style_title(sheet: Any, title: str, subtitle: str, last_col: int) -> None:
     sheet.freeze_panes = "A6"
 
 
-def _write_data_table(sheet: Any, headers: list[str], rows: list[list[Any]], *, header_row: int = 5, currency_columns: set[int] | None = None, percent_columns: set[int] | None = None, percentage_point_columns: set[int] | None = None, total_row: list[Any] | None = None) -> None:
+def _precision_format(decimals: int, *, accounting: bool = False) -> str:
+    decimals = max(0, min(8, int(decimals)))
+    base = "#,##0" + ("." + "0" * decimals if decimals else "")
+    return f"{base};[Red]({base});-" if accounting else base
+
+
+def _write_data_table(sheet: Any, headers: list[str], rows: list[list[Any]], *, header_row: int = 5, currency_columns: set[int] | None = None, percent_columns: set[int] | None = None, percentage_point_columns: set[int] | None = None, total_row: list[Any] | None = None, decimals: int = 2) -> None:
     _Workbook, _load, _chart, _ref, _scale, _bars, Alignment, Border, Font, PatternFill, Side, _DV = _openpyxl()
     from openpyxl.utils import get_column_letter
     thin = Side(style="hair", color=BORDER)
     currency_columns = currency_columns or set()
     percent_columns = percent_columns or set()
     percentage_point_columns = percentage_point_columns or set()
+    decimals = max(0, min(8, int(decimals)))
+    currency_format = _precision_format(decimals, accounting=True)
+    numeric_format = _precision_format(decimals)
+    percent_point_format = '0' + ('.' + '0' * decimals if decimals else '') + '"%"'
+    percent_format = '0' + ('.' + '0' * decimals if decimals else '') + '%'
     for col, header in enumerate(headers, 1):
         cell = sheet.cell(header_row, col, header)
         cell.fill = PatternFill("solid", fgColor=NAVY_2)
@@ -244,20 +255,20 @@ def _write_data_table(sheet: Any, headers: list[str], rows: list[list[Any]], *, 
             fill = WHITE if (row_idx - header_row) % 2 else "F3F7FA"
             if isinstance(value, (int, float)) and not isinstance(value, bool) and col in currency_columns:
                 fill = PALE_GOLD if (row_idx - header_row) % 2 else "FFF9EA"
-                cell.number_format = '#,##0.00;[Red](#,##0.00);-'
+                cell.number_format = currency_format
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             elif col in percentage_point_columns:
-                cell.number_format = '0.0"%"'
+                cell.number_format = percent_point_format
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             elif col in percent_columns:
-                cell.number_format = '0.0%'
+                cell.number_format = percent_format
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
             cell.fill = PatternFill("solid", fgColor=fill)
             cell.border = Border(bottom=thin)
             if isinstance(value, (int, float)) and col not in currency_columns and col not in percentage_point_columns and col not in percent_columns:
-                cell.number_format = '#,##0.##'
+                cell.number_format = numeric_format if isinstance(value, float) else '#,##0'
             if isinstance(value, str) and ("خسارة" in value or value.startswith("-") or value.startswith("(") ):
                 cell.font = Font(name="Arial", size=9, color="B42318")
         sheet.row_dimensions[row_idx].height = 23
@@ -271,7 +282,7 @@ def _write_data_table(sheet: Any, headers: list[str], rows: list[list[Any]], *, 
             cell.font = Font(name="Arial", bold=True, color=NAVY)
             cell.alignment = Alignment(horizontal="right", vertical="center")
             if col in currency_columns:
-                cell.number_format = '#,##0.00;[Red](#,##0.00);-'
+                cell.number_format = currency_format
         sheet.row_dimensions[row_idx].height = 26
     last_row = max(header_row + 1, header_row + len(rows))
     sheet.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{last_row}"
@@ -428,7 +439,7 @@ def export_import_template(path: str | Path, categories: list[str] | None = None
     workbook.save(path)
 
 
-def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | tuple[str, ...] = (), categories: list[str] | None = None) -> dict[str, Any]:
+def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | tuple[str, ...] = (), categories: list[str] | None = None, existing_assets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Read an Aosol template / recognized CSV and validate every non-empty row."""
     path = Path(path)
     if path.suffix.lower() == ".csv":
@@ -466,10 +477,15 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
         raise ValueError("لم أجد صف عناوين معروفًا. استخدم قالب Aosol عبر زر «قالب Excel» دون تغيير أسماء الأعمدة.")
 
     existing = {str(code).strip().casefold() for code in existing_codes}
+    existing_by_code = {
+        str(asset.get("code", "")).strip().casefold(): asset
+        for asset in (existing_assets or []) if isinstance(asset, dict)
+    }
     seen: set[str] = set()
     accepted: list[dict[str, Any]] = []
     issues: list[dict[str, Any]] = []
     duplicate_count = 0
+    updated_count = 0
     rows_scanned = 0
     category_names = normalize_categories(categories if categories is not None else CATEGORIES)
     cat_by_norm = {_normalise_header(name): name for name in category_names}
@@ -487,28 +503,37 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
             continue
         rows_scanned += 1
         raw: dict[str, Any] = {field: (values[index] if index < len(values) else None) for index, field in field_map.items()}
+        raw = {field: (None if isinstance(value, str) and not value.strip() else value) for field, value in raw.items()}
         code = str(raw.get("code") or "").strip()
         name = str(raw.get("name") or "").strip()
         problems: list[str] = []
         if not code:
             problems.append("رمز الأصل مطلوب")
-        if not name:
-            problems.append("اسم الأصل مطلوب")
         normalized_code = code.casefold()
-        is_duplicate = bool(normalized_code and (normalized_code in existing or normalized_code in seen))
+        is_existing = bool(normalized_code and normalized_code in existing)
+        existing_asset = existing_by_code.get(normalized_code)
+        is_duplicate = bool(normalized_code and normalized_code in seen)
         if is_duplicate:
             duplicate_count += 1
-            problems.append("رمز الأصل مكرر في قاعدة البيانات أو الملف")
+            problems.append("رمز الأصل مكرر داخل ملف الاستيراد")
         if normalized_code:
             seen.add(normalized_code)
 
-        parsed: dict[str, Any] = {"id": str(uuid.uuid4()), "code": code, "name": name}
+        parsed: dict[str, Any] = {"id": str(uuid.uuid4()), "code": code}
+        if name:
+            parsed["name"] = name
+        elif not is_existing:
+            problems.append("اسم الأصل مطلوب")
         for field in ("purchaseDate", "inServiceDate"):
-            try:
-                parsed[field] = _parse_date(raw.get(field))
-            except ValueError as exc:
+            if raw.get(field) not in (None, ""):
+                try:
+                    parsed[field] = _parse_date(raw.get(field))
+                except ValueError as exc:
+                    field_title = next((label.replace(" *", "") for code_key, label, _kind in TEMPLATE_COLUMNS if code_key == field), field)
+                    problems.append(f"{field_title}: {exc}")
+            elif not is_existing:
                 field_title = next((label.replace(" *", "") for code_key, label, _kind in TEMPLATE_COLUMNS if code_key == field), field)
-                problems.append(f"{field_title}: {exc}")
+                problems.append(f"{field_title}: تاريخ مطلوب")
         if parsed.get("purchaseDate") and parsed.get("inServiceDate") and parsed["inServiceDate"] < parsed["purchaseDate"]:
             problems.append("تاريخ بدء الخدمة يسبق تاريخ الشراء")
 
@@ -518,17 +543,22 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
         elif input_mode_raw == "العمر بالسنوات":
             input_mode_raw = "years"
         mode_values = {"years": "years", "rate": "rate", "سنوات": "years", "السنوات": "years", "عمر": "years", "نسبة": "rate", "نسبة سنوية": "rate", "نسبة سنوية من القيمة القابلة للإهلاك": "rate", "معدل": "rate"}
-        input_mode = mode_values.get(input_mode_raw, "years" if not input_mode_raw else "")
-        if not input_mode:
+        input_mode = mode_values.get(input_mode_raw, "years" if not input_mode_raw and not is_existing else "")
+        if input_mode_raw and not input_mode:
             problems.append("أساس إدخال الإهلاك يجب أن يكون years أو rate")
             input_mode = "years"
+        effective_mode = input_mode or "years"
 
         numeric_fields = ("purchaseCost", "additionalCosts", "salvageValue", "usefulLifeYears", "annualDepreciationRate", "totalEstimatedUnits", "producedUnitsToDate", "salePrice", "disposalCosts", "bookValueAtDisposal", "accumulatedAtDisposal")
         for field in numeric_fields:
             value = raw.get(field)
-            required = field == "purchaseCost"
+            required = field == "purchaseCost" and not is_existing
             try:
-                number = _parse_number(value, default=None if (required or field in ("usefulLifeYears", "annualDepreciationRate")) else 0.0)
+                if value in (None, ""):
+                    if required:
+                        raise ValueError("الحقل مطلوب")
+                    continue
+                number = _parse_number(value, default=None)
                 if number is None:
                     if required:
                         raise ValueError("الحقل مطلوب")
@@ -537,7 +567,7 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
                     raise ValueError("القيمة لا تقبل السالب")
                 if field == "purchaseCost" and number <= 0:
                     raise ValueError("يجب أن تكون تكلفة الشراء أكبر من صفر")
-                if field == "usefulLifeYears" and input_mode == "years" and (number < 1 or not number.is_integer()):
+                if field == "usefulLifeYears" and effective_mode == "years" and (number < 1 or not number.is_integer()):
                     raise ValueError("أدخل عمرًا صحيحًا لا يقل عن سنة")
                 if field == "annualDepreciationRate" and not 0.1 <= number <= 100:
                     raise ValueError("يجب أن يكون المعدل بين 0.1 و100 بالمئة")
@@ -545,41 +575,48 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
                     estimated = _parse_number(raw.get("totalEstimatedUnits"), default=0.0) or 0.0
                     if number > estimated:
                         raise ValueError("الوحدات المنتجة تتجاوز إجمالي الوحدات المقدرة")
-                parsed[field] = int(number) if field == "usefulLifeYears" and input_mode == "years" else number
+                parsed[field] = int(number) if field == "usefulLifeYears" and effective_mode == "years" else number
             except ValueError as exc:
                 field_title = next((label.replace(" *", "") for code_key, label, _kind in TEMPLATE_COLUMNS if code_key == field), field)
                 problems.append(f"{field_title}: {exc}")
         total_cost = float(parsed.get("purchaseCost", 0) or 0) + float(parsed.get("additionalCosts", 0) or 0)
-        if float(parsed.get("salvageValue", 0) or 0) > total_cost > 0:
+        if "salvageValue" in parsed and "purchaseCost" in parsed and float(parsed.get("salvageValue", 0) or 0) > total_cost > 0:
             problems.append("القيمة التخريدية تتجاوز التكلفة الرأسمالية")
 
         category_raw = str(raw.get("category") or "").strip()
         category = cat_by_norm.get(_normalise_header(category_raw))
-        if not category:
+        if not category and not is_existing:
             problems.append("الفئة مطلوبة ويجب اختيارها من القالب")
-        else:
+        elif category:
             parsed["category"] = category
         method_raw = str(raw.get("depreciationMethod") or "").strip()
         method = method_by_norm.get(_normalise_header(method_raw))
-        if not method:
+        if not method and not is_existing:
             problems.append("طريقة الإهلاك مطلوبة ويجب اختيارها من القالب")
-        else:
+        elif method:
             parsed["depreciationMethod"] = method
-        parsed["depreciationInputMode"] = input_mode
-        if input_mode == "rate":
+        if input_mode:
+            parsed["depreciationInputMode"] = input_mode
+        if effective_mode == "rate":
             if method and method != "straight_line":
                 problems.append("إدخال المعدل السنوي متاح لطريقة القسط الثابت فقط")
             rate = parsed.get("annualDepreciationRate")
-            if rate is None:
+            if rate is None and not is_existing:
                 problems.append("المعدل السنوي مطلوب عند اختيار rate")
-            elif 0.1 <= rate <= 100:
+            elif rate is not None and 0.1 <= rate <= 100:
                 parsed["usefulLifeYears"] = 100.0 / rate
-        elif "usefulLifeYears" not in parsed:
+        elif "usefulLifeYears" not in parsed and not is_existing:
             problems.append("العمر الإنتاجي مطلوب عند اختيار years")
-        rule_raw = str(raw.get("startDepreciationRule") or "mid_month_15").strip()
-        parsed["startDepreciationRule"] = rule_by_norm.get(_normalise_header(rule_raw), "mid_month_15")
-        status_raw = str(raw.get("status") or "نشط").strip()
-        parsed["status"] = status_by_norm.get(_normalise_header(status_raw), "active")
+        rule_raw = str(raw.get("startDepreciationRule") or ("mid_month_15" if not is_existing else "")).strip()
+        if rule_raw:
+            rule = rule_by_norm.get(_normalise_header(rule_raw))
+            if rule:
+                parsed["startDepreciationRule"] = rule
+        status_raw = str(raw.get("status") or ("نشط" if not is_existing else "")).strip()
+        if status_raw:
+            status = status_by_norm.get(_normalise_header(status_raw))
+            if status:
+                parsed["status"] = status
         if raw.get("startDepreciationRule") and _normalise_header(rule_raw) not in rule_by_norm:
             problems.append("قاعدة بدء الإهلاك غير معروفة")
         if raw.get("status") and _normalise_header(status_raw) not in status_by_norm:
@@ -587,25 +624,26 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
 
         for field, _header, kind in TEMPLATE_COLUMNS:
             if kind == "text" and field not in ("code", "name"):
-                parsed[field] = str(raw.get(field) or "").strip()
+                if raw.get(field) not in (None, ""):
+                    parsed[field] = str(raw.get(field)).strip()
         for field in ("disposalDate", "buyerName", "disposalReason"):
-            if field in ("buyerName", "disposalReason"):
+            if field in ("buyerName", "disposalReason") and raw.get(field) not in (None, ""):
                 parsed[field] = str(raw.get(field) or "").strip()
         if raw.get("disposalDate") not in (None, ""):
             try:
                 parsed["disposalDate"] = _parse_date(raw.get("disposalDate"))
             except ValueError as exc:
                 problems.append(f"تاريخ الاستبعاد: {exc}")
-        if parsed["status"] == "disposed":
+        if parsed.get("status") == "disposed":
             disposal_type_map = {_normalise_header(label): key for key, label in DISPOSAL_TYPES.items()}
             disposal_type_map.update({_normalise_header(key): key for key in DISPOSAL_TYPES})
             disposal_type_raw = str(raw.get("disposalType") or "بيع").strip()
             disposal_type = disposal_type_map.get(_normalise_header(disposal_type_raw))
-            if not parsed.get("disposalDate"):
+            if not parsed.get("disposalDate") and not is_existing:
                 problems.append("تاريخ الاستبعاد مطلوب للأصل المستبعد")
             if not disposal_type:
                 problems.append("نوع الاستبعاد غير معروف")
-            if raw.get("bookValueAtDisposal") in (None, "") or raw.get("accumulatedAtDisposal") in (None, ""):
+            if (raw.get("bookValueAtDisposal") in (None, "") or raw.get("accumulatedAtDisposal") in (None, "")) and not is_existing:
                 problems.append("القيمة الدفترية ومجمع الإهلاك مطلوبان للأصل المستبعد")
             if parsed.get("disposalDate") and disposal_type and raw.get("bookValueAtDisposal") not in (None, "") and raw.get("accumulatedAtDisposal") not in (None, ""):
                 sale_price = float(parsed.get("salePrice", 0) or 0)
@@ -613,32 +651,51 @@ def parse_import_file(path: str | Path, existing_codes: set[str] | list[str] | t
                 book_value = float(parsed.get("bookValueAtDisposal", 0) or 0)
                 accumulated_at = float(parsed.get("accumulatedAtDisposal", 0) or 0)
                 parsed["disposal"] = {"disposalDate": parsed["disposalDate"], "disposalType": disposal_type, "salePrice": sale_price, "disposalCosts": disposal_costs, "bookValueAtDisposal": book_value, "accumulatedAtDisposal": accumulated_at, "gainLoss": sale_price - disposal_costs - book_value, "buyerName": parsed.get("buyerName", ""), "reason": parsed.get("disposalReason", "")}
-        elif parsed.get("disposalDate"):
+        elif parsed.get("disposalDate") and parsed.get("status"):
             problems.append("لا يمكن إدخال تاريخ استبعاد لحالة أصل غير مستبعد")
-        parsed.setdefault("additionalCosts", 0.0)
-        parsed.setdefault("salvageValue", 0.0)
-        parsed.setdefault("totalEstimatedUnits", 0.0)
-        parsed.setdefault("producedUnitsToDate", 0.0)
-        parsed.setdefault("department", "")
-        parsed.setdefault("location", "")
-        parsed.setdefault("custodian", "")
-        parsed.setdefault("status", "active")
+        if not is_existing:
+            parsed.setdefault("additionalCosts", 0.0)
+            parsed.setdefault("salvageValue", 0.0)
+            parsed.setdefault("totalEstimatedUnits", 0.0)
+            parsed.setdefault("producedUnitsToDate", 0.0)
+            parsed.setdefault("department", "")
+            parsed.setdefault("location", "")
+            parsed.setdefault("custodian", "")
+            parsed.setdefault("status", "active")
         parsed["createdAt"] = datetime.now().isoformat(timespec="seconds")
         parsed["updatedAt"] = parsed["createdAt"]
         parsed["sourceRow"] = row_number
+        if existing_asset and not problems:
+            merged = dict(existing_asset)
+            for key, value in parsed.items():
+                if key in {"id", "additionOrder", "sourceRow", "importAction", "createdAt"}:
+                    continue
+                if value is None or value == "" or value == [] or value == {}:
+                    continue
+                merged[key] = value
+            try:
+                validate_imported_asset_state(merged)
+            except ValueError as exc:
+                problems.append(str(exc))
         if problems:
             issues.append({"row": row_number, "code": code, "name": name, "reason": "؛ ".join(problems), "duplicate": is_duplicate})
         else:
             parsed.pop("sourceRow", None)
+            parsed["importAction"] = "update" if is_existing else "add"
             accepted.append(parsed)
+            if is_existing:
+                updated_count += 1
 
-    return {"sheet": selected_name, "assets": accepted, "issues": issues, "duplicateCount": duplicate_count, "rowsScanned": rows_scanned, "validCount": len(accepted), "issueCount": len(issues)}
+    added_count = len(accepted) - updated_count
+    return {"sheet": selected_name, "assets": accepted, "issues": issues, "duplicateCount": duplicate_count, "rowsScanned": rows_scanned, "validCount": len(accepted), "issueCount": len(issues), "addedCount": added_count, "updatedCount": updated_count}
 
 
-def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], company: str, currency: str) -> None:
+def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], company: str, currency: str, decimals: int = 2) -> None:
     Workbook, _load, BarChart, Reference, ColorScaleRule, DataBarRule, Alignment, _Border, Font, PatternFill, _Side, _DV = _openpyxl()
     from openpyxl.utils import get_column_letter
     from aosol_reports import build_asset_report
+    decimals = max(0, min(8, int(decimals)))
+    currency_format = _precision_format(decimals, accounting=True)
     now = date.today()
     report = build_asset_report(assets, date(now.year, 1, 1), now)
     workbook = Workbook()
@@ -660,7 +717,7 @@ def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], compa
         value_cell.font = Font(name="Arial", size=16, bold=True, color=TEAL if index == 3 else NAVY)
         label_cell.alignment = Alignment(horizontal="center", vertical="center")
         value_cell.alignment = Alignment(horizontal="center", vertical="center")
-        value_cell.number_format = '#,##0.00;[Red](#,##0.00);-'
+        value_cell.number_format = currency_format
         for c in (col, col + 1):
             overview.column_dimensions[get_column_letter(c)].width = 21
     overview.merge_cells("B9:I9")
@@ -677,10 +734,10 @@ def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], compa
     overview["D11"] = "مؤشرات التقرير"
     overview["D11"].font = Font(name="Arial", size=12, bold=True, color=NAVY)
     insights = [
-        f"رصيد أول المدة: {totals['openingBookValue']:,.2f} {currency}",
-        f"قيمة الأصول المستبعدة: {totals['disposalBookValue']:,.2f} {currency}",
-        f"صافي متحصلات الاستبعاد: {totals['proceeds'] - totals['disposalCosts']:,.2f} {currency}",
-        f"الربح / (الخسارة) من الاستبعاد: {totals['gainLoss']:,.2f} {currency}",
+        f"رصيد أول المدة: {totals['openingBookValue']:,.{decimals}f} {currency}",
+        f"قيمة الأصول المستبعدة: {totals['disposalBookValue']:,.{decimals}f} {currency}",
+        f"صافي متحصلات الاستبعاد: {totals['proceeds'] - totals['disposalCosts']:,.{decimals}f} {currency}",
+        f"الربح / (الخسارة) من الاستبعاد: {totals['gainLoss']:,.{decimals}f} {currency}",
     ]
     for row, text in enumerate(insights, 12):
         overview.merge_cells(start_row=row, start_column=4, end_row=row, end_column=9)
@@ -697,7 +754,7 @@ def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], compa
             group_cell = overview.cell(i, 2, group["group"])
             group_cell.data_type = "s"
             overview.cell(i, 3, group["endingBookValue"])
-            overview.cell(i, 3).number_format = '#,##0.00'
+            overview.cell(i, 3).number_format = _precision_format(decimals)
         chart = BarChart()
         chart.type = "bar"
         chart.style = 10
@@ -719,13 +776,13 @@ def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], compa
     _style_title(sheet, "سجل الأصول الثابتة", f"{company}  |  العملة: {currency}  |  تقرير حتى {now.isoformat()}", 25)
     headers = ["رمز الأصل", "رمز الحساب", "اسم الأصل", "الفئة", "تاريخ الشراء", "تاريخ بدء الخدمة", "تكلفة الشراء", "تكاليف إضافية", "التكلفة الرأسمالية", "القيمة التخريدية", "أساس الإدخال", "المعدل السنوي من القيمة القابلة للإهلاك (%)", "العمر الإنتاجي", "طريقة الإهلاك", "قاعدة البدء", "الحالة", "الإدارة", "الموقع", "العهدة", "الرقم التسلسلي", "المورد", "رقم الفاتورة", "مجمع الإهلاك", "صافي القيمة الدفترية", "ملاحظات"]
     rows = []
-    for asset in sorted(assets, key=lambda item: (str(item.get("category", "")), str(item.get("name", "")))):
+    for asset in assets:
         val = valuation(asset)
         is_rate = asset.get("depreciationMethod", "straight_line") == "straight_line" and asset.get("depreciationInputMode", "years") == "rate"
         life = money(asset.get("usefulLifeYears"))
         annual_rate = money(asset.get("annualDepreciationRate")) if is_rate else (100.0 / life if asset.get("depreciationMethod", "straight_line") == "straight_line" and life > 0 else None)
         rows.append([asset.get("code"), asset.get("accountCode"), asset.get("name"), asset.get("category"), asset.get("purchaseDate"), asset.get("inServiceDate"), money(asset.get("purchaseCost")), money(asset.get("additionalCosts")), val["totalCost"], money(asset.get("salvageValue")), "النسبة من القيمة القابلة للإهلاك" if is_rate else "العمر بالسنوات", annual_rate, asset.get("usefulLifeYears"), METHODS.get(asset.get("depreciationMethod"), asset.get("depreciationMethod")), RULE_LABELS.get(asset.get("startDepreciationRule"), "منتصف الشهر (١–١٥)"), STATUSES.get(asset.get("status"), "نشط"), asset.get("department"), asset.get("location"), asset.get("custodian"), asset.get("serialNumber"), asset.get("supplier"), asset.get("invoiceNumber"), val["accumulatedDepreciation"], val["netBookValue"], asset.get("notes")])
-    _write_data_table(sheet, headers, rows, header_row=5, currency_columns={7, 8, 9, 10, 23, 24}, percentage_point_columns={12})
+    _write_data_table(sheet, headers, rows, header_row=5, currency_columns={7, 8, 9, 10, 23, 24}, percentage_point_columns={12}, decimals=decimals)
     sheet.freeze_panes = "A6"
     if rows:
         sheet.conditional_formatting.add(f"U6:U{5 + len(rows)}", DataBarRule(start_type="min", end_type="max", color=TEAL))
@@ -738,7 +795,7 @@ def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], compa
         headers = ["رمز الحساب / الفئة / الإدارة", "عدد الأصول", "التكلفة الإجمالية", "رصيد أول المدة", "الإضافات", "إهلاك الفترة", "قيمة الاستبعادات", "الربح / (الخسارة)", "صافي القيمة آخر المدة"]
         rows = [[g["group"], g["assetCount"], g["totalCost"], g["openingBookValue"], g["additions"], g["periodExpense"], g["disposalBookValue"], g["gainLoss"], g["endingBookValue"]] for g in groups]
         totals_row = ["الإجمالي", sum(g["assetCount"] for g in groups)] + [sum(float(g[key]) for g in groups) for key in ("totalCost", "openingBookValue", "additions", "periodExpense", "disposalBookValue", "gainLoss", "endingBookValue")]
-        _write_data_table(grouped, headers, rows, header_row=5, currency_columns=set(range(3, 10)), total_row=totals_row)
+        _write_data_table(grouped, headers, rows, header_row=5, currency_columns=set(range(3, 10)), total_row=totals_row, decimals=decimals)
         if rows:
             grouped.conditional_formatting.add(f"F6:F{5 + len(rows)}", DataBarRule(start_type="min", end_type="max", color=GOLD))
 
@@ -755,16 +812,18 @@ def export_assets_workbook(path: str | Path, assets: list[dict[str, Any]], compa
         annual_rate = money(asset.get("annualDepreciationRate")) if is_rate else (100.0 / life if asset.get("depreciationMethod", "straight_line") == "straight_line" and life > 0 else None)
         for row in depreciation_schedule(asset):
             schedule_rows.append([asset.get("code"), asset.get("name"), asset.get("category"), row["period"], row["beginning"], row["expense"], row["accumulated"], row["ending"], METHODS.get(asset.get("depreciationMethod"), ""), "النسبة من القيمة القابلة للإهلاك" if is_rate else "العمر بالسنوات", annual_rate])
-    _write_data_table(schedule_sheet, schedule_headers, schedule_rows, header_row=5, currency_columns={5, 6, 7, 8}, percentage_point_columns={11})
+    _write_data_table(schedule_sheet, schedule_headers, schedule_rows, header_row=5, currency_columns={5, 6, 7, 8}, percentage_point_columns={11}, decimals=decimals)
     schedule_sheet.freeze_panes = "A6"
     workbook.properties.title = "سجل الأصول الثابتة - Aosol"
     workbook.properties.creator = "Aosol"
     workbook.save(path)
 
 
-def export_report_workbook(path: str | Path, report: dict[str, Any], company: str, currency: str, report_kind: str = "حركة الأصول للفترة") -> None:
+def export_report_workbook(path: str | Path, report: dict[str, Any], company: str, currency: str, report_kind: str = "حركة الأصول للفترة", decimals: int = 2) -> None:
     Workbook, _load, BarChart, Reference, _scale, DataBarRule, Alignment, _Border, Font, PatternFill, _Side, _DV = _openpyxl()
     from openpyxl.utils import get_column_letter
+    decimals = max(0, min(8, int(decimals)))
+    currency_format = _precision_format(decimals, accounting=True)
     workbook = Workbook()
     summary = workbook.active
     summary.title = "الملخص التنفيذي"
@@ -786,12 +845,12 @@ def export_report_workbook(path: str | Path, report: dict[str, Any], company: st
         summary.cell(5, col).font = Font(name="Arial", bold=True, color=NAVY)
         summary.cell(6, col).font = Font(name="Arial", size=16, bold=True, color=TEAL)
         summary.cell(5, col).alignment = summary.cell(6, col).alignment = Alignment(horizontal="center", vertical="center")
-        summary.cell(6, col).number_format = '#,##0.00;[Red](#,##0.00);-'
+        summary.cell(6, col).number_format = currency_format
     total_names = [("رصيد أول المدة", "openingBookValue"), ("قيمة الاستبعادات", "disposalBookValue"), ("متحصلات البيع", "proceeds"), ("تكاليف الاستبعاد", "disposalCosts"), ("الربح / (الخسارة)", "gainLoss")]
     for i, (label, key) in enumerate(total_names, 10):
         summary.cell(i, 2, label).font = Font(name="Arial", bold=True, color=NAVY)
         summary.cell(i, 3, report["totals"][key]).font = Font(name="Arial", color=INK)
-        summary.cell(i, 3).number_format = '#,##0.00;[Red](#,##0.00);-'
+        summary.cell(i, 3).number_format = currency_format
         summary.cell(i, 3).alignment = Alignment(horizontal="right")
     for i, sheet_name in enumerate(["التفاصيل", "حسب الحساب", "حسب الفئة", "حسب الإدارة", "الاستبعادات"], 10):
         cell = summary.cell(i, 5, sheet_name)
@@ -810,7 +869,7 @@ def export_report_workbook(path: str | Path, report: dict[str, Any], company: st
         summary.cell(start + 1, 2).font = summary.cell(start + 1, 3).font = Font(name="Arial", bold=True, color=WHITE)
         for r, item in enumerate(report["categories"][:8], start + 2):
             summary.cell(r, 2, item["group"])
-            summary.cell(r, 3, item["periodExpense"]).number_format = '#,##0.00'
+            summary.cell(r, 3, item["periodExpense"]).number_format = _precision_format(decimals)
         chart = BarChart()
         chart.type = "bar"
         chart.style = 10
@@ -844,7 +903,7 @@ def export_report_workbook(path: str | Path, report: dict[str, Any], company: st
                 percentage_point_cols.add(index)
             elif any(label in header for label in ("قيمة", "تكلفة", "رصيد", "الإضافات", "الإهلاك", "مصروف", "متحصلات", "الربح", "الخسارة")):
                 currency_cols.add(index)
-        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=currency_cols, percentage_point_columns=percentage_point_cols)
+        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=currency_cols, percentage_point_columns=percentage_point_cols, decimals=decimals)
         sheet.freeze_panes = "A6"
         if rows and "مصروف الإهلاك" in headers:
             col = headers.index("مصروف الإهلاك") + 1
@@ -855,12 +914,25 @@ def export_report_workbook(path: str | Path, report: dict[str, Any], company: st
     workbook.save(path)
 
 
-def export_report_csv(path: str | Path, report: dict[str, Any], kind: str) -> None:
+def export_report_csv(path: str | Path, report: dict[str, Any], kind: str, decimals: int = 2) -> None:
     headers, rows, _title = report_view(report, kind)
+    decimals = max(0, min(8, int(decimals)))
+    amount_terms = ("قيمة", "تكلفة", "رصيد", "الإضافات", "الإهلاك", "مصروف", "متحصلات", "الربح", "الخسارة")
+    formatted_rows = []
+    for row in rows:
+        formatted = []
+        for header, value in zip(headers, row):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and any(term in header for term in amount_terms):
+                formatted.append(f"{value:.{decimals}f}")
+            elif isinstance(value, float):
+                formatted.append(f"{value:.{decimals}f}")
+            else:
+                formatted.append(safe_spreadsheet_text(value))
+        formatted_rows.append(formatted)
     with open(path, "w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
         writer.writerow(headers)
-        writer.writerows([[safe_spreadsheet_text(value) for value in row] for row in rows])
+        writer.writerows(formatted_rows)
 
 
 CUSTOM_DETAIL_FIELDS: list[tuple[str, str]] = [
@@ -913,9 +985,11 @@ def export_custom_period_workbook(
     include_detail_total: bool = True,
     orientation: str = "landscape",
     filters: dict[str, str] | None = None,
+    decimals: int = 2,
 ) -> None:
     """Create a customizable, Arabic RTL A4 workbook for monthly/yearly/custom ranges."""
     Workbook, _load, _chart, _ref, _scale, _bars, Alignment, _Border, Font, PatternFill, _Side, _DV = _openpyxl()
+    decimals = max(0, min(8, int(decimals)))
     start = from_date if isinstance(from_date, date) else date.fromisoformat(str(from_date)[:10])
     end = to_date if isinstance(to_date, date) else date.fromisoformat(str(to_date)[:10])
     ranges = period_ranges(start, end, granularity)
@@ -976,7 +1050,7 @@ def export_custom_period_workbook(
             ("صافي القيمة آخر المدة", "endingBookValue", True),
         ]
         rows = [[label, totals[key]] for label, key, _is_money in summary_fields]
-        _write_data_table(sheet, ["المؤشر", "القيمة"], rows, header_row=5, currency_columns={2})
+        _write_data_table(sheet, ["المؤشر", "القيمة"], rows, header_row=5, currency_columns={2}, decimals=decimals)
         sheet.column_dimensions["B"].width = 34
         sheet.column_dimensions["C"].width = 24
         sheet["B18"] = f"التقسيم: {granularity}  |  تم تطبيق مرشحات الفئة والإدارة والحالة والبحث المحددة في مركز التقارير."
@@ -1004,7 +1078,7 @@ def export_custom_period_workbook(
                 flows[key] += float(report["totals"][key])
         total_row = ["مجموع الحركات*", "", "", "", "", "", flows["additions"], flows["periodExpense"], flows["disposalBookValue"], flows["proceeds"], flows["disposalCosts"], flows["gainLoss"], ""] if include_detail_total else None
         money_cols = set(range(5, 14))
-        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=money_cols, total_row=total_row)
+        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=money_cols, total_row=total_row, decimals=decimals)
         note_row = 8 + len(rows)
         sheet.cell(note_row, 1, "* إجمالي الحركات يجمع التدفقات فقط. التكلفة الإجمالية وأرصدة أول/آخر المدة أرقام رصيدية، وليست قابلة للجمع عبر الشهور/السنوات.")
         sheet.cell(note_row, 1).font = Font(name="Arial", size=9, italic=True, color=MUTED)
@@ -1029,7 +1103,7 @@ def export_custom_period_workbook(
             ]
         currency_cols = {index for index, key in enumerate(chosen_columns, 1) if key in CUSTOM_MONEY_FIELDS}
         percent_point_cols = {index for index, key in enumerate(chosen_columns, 1) if key in CUSTOM_PERCENT_POINT_FIELDS}
-        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=currency_cols, percentage_point_columns=percent_point_cols, total_row=total_row)
+        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=currency_cols, percentage_point_columns=percent_point_cols, total_row=total_row, decimals=decimals)
 
     def add_group_sheet(title: str, group_label: str, groups: list[dict[str, Any]], tab_color: str) -> None:
         sheet = workbook.create_sheet(title)
@@ -1039,7 +1113,7 @@ def export_custom_period_workbook(
         rows = [[group["group"]] + [group.get(key, 0) for key, _label in GROUP_METRICS] for group in groups]
         totals = overall["totals"]
         total_row = ["الإجمالي العام"] + [totals.get(key, 0) for key, _label in GROUP_METRICS] if include_detail_total else None
-        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=set(range(3, len(headers) + 1)), total_row=total_row)
+        _write_data_table(sheet, headers, rows, header_row=5, currency_columns=set(range(3, len(headers) + 1)), total_row=total_row, decimals=decimals)
 
     if include_accounts:
         add_group_sheet("حسب الحساب", "رمز الحساب", overall["accounts"], "4C78A8")

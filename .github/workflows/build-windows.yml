@@ -1,4 +1,4 @@
-name: Build Aosol Windows EXE
+name: Build Aosol Windows Installer
 
 on:
   workflow_dispatch:
@@ -9,10 +9,11 @@ on:
       - 'tests/**'
       - 'requirements.txt'
       - 'assets/**'
+      - 'installer/**'
       - '.github/workflows/build-windows.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -20,22 +21,93 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: requirements.txt
-      - name: Install dependencies
+
+      - name: Install Python dependencies
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
       - name: Run Python tests
         run: python -m unittest discover -s tests -v
-      - name: Build standalone executable
+
+      - name: Build standalone application executable
         run: pyinstaller --noconfirm --clean --onefile --windowed --name Aosol --icon assets/aosol.ico main.py
-      - name: Upload EXE artifact
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Compile installable Setup EXE
+        shell: pwsh
+        run: |
+          $compiler = "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $compiler)) { throw "Inno Setup compiler not found at $compiler" }
+          & $compiler "installer\Aosol.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist-installer\Aosol-Setup.exe")) { throw "Installer output was not created." }
+
+      - name: Smoke-test install, launch, and uninstall
+        shell: pwsh
+        run: |
+          $installer = (Resolve-Path "dist-installer\Aosol-Setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP "AosolInstallerSmoke"
+          if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+          $install = Start-Process -FilePath $installer -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$installDir") -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Silent installation failed with exit code $($install.ExitCode)." }
+          $appExe = Join-Path $installDir "Aosol.exe"
+          $uninstaller = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path $appExe)) { throw "Installed application executable is missing." }
+          if (-not (Test-Path $uninstaller)) { throw "Uninstaller executable is missing." }
+          $app = Start-Process -FilePath $appExe -PassThru
+          Start-Sleep -Seconds 12
+          $app.Refresh()
+          if ($app.HasExited) { throw "Installed application exited during startup with code $($app.ExitCode)." }
+          Stop-Process -Id $app.Id -Force
+          $remove = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+          if ($remove.ExitCode -ne 0) { throw "Uninstallation failed with exit code $($remove.ExitCode)." }
+          if (Test-Path $appExe) { throw "Application files remain after uninstall." }
+
+      - name: Write SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash "dist-installer\Aosol-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "SHA256 $hash  Aosol-Setup.exe" | Set-Content -Path "dist-installer\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Aosol-Windows-EXE
-          path: dist/Aosol.exe
+          name: Aosol-Windows-Installer
+          path: |
+            dist-installer/Aosol-Setup.exe
+            dist-installer/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish direct-download GitHub release
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "v1.4.0"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag `
+              "dist-installer/Aosol-Setup.exe" `
+              "dist-installer/SHA256SUMS.txt" `
+              --repo $env:GITHUB_REPOSITORY `
+              --title "Aosol 1.4.0 for Windows" `
+              --notes "Windows installer for Aosol 1.4.0. SHA-256 checksum is included as SHA256SUMS.txt."
+          } else {
+            gh release upload $tag `
+              "dist-installer/Aosol-Setup.exe" `
+              "dist-installer/SHA256SUMS.txt" `
+              --repo $env:GITHUB_REPOSITORY `
+              --clobber
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

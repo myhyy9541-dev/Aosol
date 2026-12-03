@@ -56,6 +56,10 @@ class AosolApp(tk.Tk):
         self.company = self.store.get_setting("company_name") or "شركة سبأ للتجارة والاستثمار المحدودة"
         self.commercial_reg = self.store.get_setting("commercial_reg") or ""
         self.tax_number = self.store.get_setting("tax_number") or ""
+        try:
+            self.decimal_places = max(0, min(8, int(self.store.get_setting("decimal_places") or "2")))
+        except (TypeError, ValueError):
+            self.decimal_places = 2
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="الكل")
         self.category_filter_var = tk.StringVar(value="الكل")
@@ -117,7 +121,7 @@ class AosolApp(tk.Tk):
         footer.pack_propagate(False)
         self.footer_label = tk.Label(footer, text="", bg=NAVY_DARK, fg="#c2ccda", font=("Tahoma", 9), anchor="e")
         self.footer_label.pack(side="right", padx=25, pady=7)
-        tk.Label(footer, text="Aosol Desktop 1.0  |  Python", bg=NAVY_DARK, fg="#93a4bb", font=("Arial", 9)).pack(side="left", padx=25, pady=7)
+        tk.Label(footer, text="Aosol Desktop 1.4.0  |  Python", bg=NAVY_DARK, fg="#93a4bb", font=("Arial", 9)).pack(side="left", padx=25, pady=7)
 
     def _button(self, parent: tk.Widget, text: str, command: Callable[[], None], kind: str = "normal", width: int | None = None) -> tk.Button:
         if kind == "primary":
@@ -157,9 +161,9 @@ class AosolApp(tk.Tk):
         cards = tk.Frame(self.content, bg=BG)
         cards.pack(fill="x", pady=(0, 18))
         self._card(cards, "عدد الأصول المسجلة", fmt(len(self.assets)), f"منها {disposed} أصل مستبعد", TEAL)
-        self._card(cards, "إجمالي التكلفة التاريخية", fmt(total), self.currency, "#4c78a8")
-        self._card(cards, "مجمع الإهلاك", fmt(accum), self.currency, GOLD)
-        self._card(cards, "صافي القيمة الدفترية", fmt(book), self.currency, "#46a17d")
+        self._card(cards, "إجمالي التكلفة التاريخية", fmt(total, self.decimal_places), self.currency, "#4c78a8")
+        self._card(cards, "مجمع الإهلاك", fmt(accum, self.decimal_places), self.currency, GOLD)
+        self._card(cards, "صافي القيمة الدفترية", fmt(book, self.decimal_places), self.currency, "#46a17d")
 
         panel = tk.Frame(self.content, bg=WHITE, highlightbackground=BORDER, highlightthickness=1)
         panel.pack(fill="both", expand=True)
@@ -190,9 +194,9 @@ class AosolApp(tk.Tk):
 
         table_wrap = tk.Frame(panel, bg=WHITE)
         table_wrap.pack(fill="both", expand=True, padx=18, pady=(0, 12))
-        cols = ("code", "name", "category", "department", "service", "cost", "accum", "book", "method", "status")
+        cols = ("sequence", "code", "name", "category", "department", "service", "cost", "accum", "book", "method", "status")
         self.tree = ttk.Treeview(table_wrap, columns=cols, show="headings", selectmode="browse")
-        headings = [("code", "رمز الأصل", 110), ("name", "اسم الأصل", 220), ("category", "التصنيف", 160), ("department", "الإدارة", 150), ("service", "تاريخ التشغيل", 110), ("cost", "التكلفة الإجمالية", 130), ("accum", "مجمع الإهلاك", 130), ("book", "صافي القيمة الدفترية", 145), ("method", "طريقة الإهلاك", 155), ("status", "الحالة", 100)]
+        headings = [("sequence", "تسلسل الإضافة", 100), ("code", "رمز الأصل", 110), ("name", "اسم الأصل", 220), ("category", "التصنيف", 160), ("department", "الإدارة", 150), ("service", "تاريخ التشغيل", 110), ("cost", "التكلفة الإجمالية", 130), ("accum", "مجمع الإهلاك", 130), ("book", "صافي القيمة الدفترية", 145), ("method", "طريقة الإهلاك", 155), ("status", "الحالة", 100)]
         for col, label, width in headings:
             self.tree.heading(col, text=label, anchor="e", command=lambda current=col: self._sort_by(current))
             self.tree.column(col, width=width, anchor="e", stretch=(col in ("name", "department")))
@@ -216,6 +220,7 @@ class AosolApp(tk.Tk):
         self._button(actions, "استيراد", self.import_file).pack(side="left", padx=8, pady=9)
         self._button(actions, "بيانات تجريبية", self.load_demo).pack(side="left", padx=8, pady=9)
         self._button(actions, "حذف", self.delete_asset, kind="danger").pack(side="left", padx=8, pady=9)
+        self._button(actions, "حذف جميع الأصول", self.delete_all_assets, kind="danger").pack(side="left", padx=8, pady=9)
         self.populate()
         self.footer_label.config(text=f"{self.company}   •   العملة: {self.currency}   •   قاعدة البيانات محلية على هذا الجهاز")
 
@@ -245,7 +250,7 @@ class AosolApp(tk.Tk):
             if selected_department != "الكل" and asset.get("department", "") != selected_department:
                 continue
             tags = ("disposed",) if state == "disposed" else (("odd",) if index % 2 else ())
-            values = (asset.get("code", ""), asset.get("name", ""), asset.get("category", ""), asset.get("department", ""), asset.get("inServiceDate", ""), fmt(val["totalCost"]), fmt(val["accumulatedDepreciation"]), fmt(val["netBookValue"]), METHODS.get(asset.get("depreciationMethod"), ""), STATUSES.get(state, "نشط"))
+            values = (asset.get("additionOrder") or index + 1, asset.get("code", ""), asset.get("name", ""), asset.get("category", ""), asset.get("department", ""), asset.get("inServiceDate", ""), fmt(val["totalCost"], self.decimal_places), fmt(val["accumulatedDepreciation"], self.decimal_places), fmt(val["netBookValue"], self.decimal_places), METHODS.get(asset.get("depreciationMethod"), ""), STATUSES.get(state, "نشط"))
             self.tree.insert("", "end", iid=asset["id"], values=values, tags=tags)
 
     def _sort_by(self, column: str) -> None:
@@ -255,6 +260,11 @@ class AosolApp(tk.Tk):
         children = list(self.tree.get_children(""))
         def sort_key(item: str) -> Any:
             value = self.tree.set(item, column)
+            if column == "sequence":
+                try:
+                    return int(value)
+                except ValueError:
+                    return 0
             if column in ("cost", "accum", "book"):
                 try:
                     return float(value.replace(",", ""))
@@ -332,6 +342,25 @@ class AosolApp(tk.Tk):
             self.store.delete(asset["id"])
             self.refresh()
 
+    def delete_all_assets(self) -> None:
+        count = len(self.assets)
+        if count == 0:
+            messagebox.showinfo("حذف جميع الأصول", "لا توجد أصول مسجلة لحذفها.", parent=self)
+            return
+        confirmed = messagebox.askyesno(
+            "تأكيد حذف جميع الأصول",
+            f"تحذير: سيتم حذف جميع الأصول المسجلة وعددها {count} نهائيًا، ولا يمكن التراجع عن هذه العملية. هل توافق على حذفها جميعًا؟",
+            parent=self,
+        )
+        if not confirmed:
+            return
+        try:
+            deleted = self.store.delete_all()
+            self.refresh()
+            messagebox.showinfo("اكتمل الحذف", f"تم حذف {deleted} أصلًا.", parent=self)
+        except Exception as exc:
+            messagebox.showerror("تعذر حذف الأصول", f"لم يتم حذف السجل: {exc}", parent=self)
+
     def dispose_asset(self) -> None:
         asset = self.selected_asset()
         if not asset:
@@ -356,7 +385,7 @@ class AosolApp(tk.Tk):
         form_scroll.pack(fill="both", expand=True, padx=12, pady=(12, 4))
         form = form_scroll.content
         tk.Label(form, text="تسجيل بيع أو استبعاد الأصل", bg=WHITE, fg=NAVY, font=("Tahoma", 14, "bold")).pack(anchor="e", padx=22, pady=(12, 10))
-        tk.Label(form, text=f"القيمة الدفترية الحالية: {fmt(val['netBookValue'])} {self.currency}", bg=WHITE, fg=MUTED, font=("Tahoma", 10)).pack(anchor="e", padx=22, pady=5)
+        tk.Label(form, text=f"القيمة الدفترية الحالية: {fmt(val['netBookValue'], self.decimal_places)} {self.currency}", bg=WHITE, fg=MUTED, font=("Tahoma", 10)).pack(anchor="e", padx=22, pady=5)
         price_var, cost_var, date_var = tk.StringVar(value="0"), tk.StringVar(value="0"), tk.StringVar(value=date.today().isoformat())
         buyer_var, reason_var = tk.StringVar(), tk.StringVar()
         type_labels = {label: code for code, label in DISPOSAL_TYPES.items()}
@@ -390,14 +419,14 @@ class AosolApp(tk.Tk):
             self.store.save(asset)
             dialog.destroy()
             self.refresh()
-            messagebox.showinfo("تم الاستبعاد", f"الربح / (الخسارة): {fmt(gain_loss)} {self.currency}", parent=self)
+            messagebox.showinfo("تم الاستبعاد", f"الربح / (الخسارة): {fmt(gain_loss, self.decimal_places)} {self.currency}", parent=self)
         self._button(dialog, "تأكيد الاستبعاد", confirm, kind="primary").pack(side="left", padx=22, pady=12)
 
     def open_reports(self) -> None:
         if not self.assets:
             messagebox.showinfo("التقارير", "لا توجد أصول لعرضها بعد.", parent=self)
             return
-        ReportsDialog(self, self.assets, self.company, self.currency)
+        ReportsDialog(self, self.assets, self.company, self.currency, decimals=self.decimal_places)
 
     def manage_categories(self) -> None:
         CategoryManagerDialog(self, self.store)
@@ -420,7 +449,7 @@ class AosolApp(tk.Tk):
         top = tk.Frame(dialog, bg=NAVY)
         top.pack(fill="x")
         tk.Label(top, text=f"جدول الإهلاك  |  {asset['name']}", bg=NAVY, fg=WHITE, font=("Tahoma", 14, "bold"), anchor="e").pack(fill="x", padx=20, pady=(14, 5))
-        tk.Label(top, text=f"{asset['code']}     •     {METHODS.get(asset.get('depreciationMethod'), '')}     •     صافي القيمة: {fmt(val['netBookValue'])} {self.currency}", bg=NAVY, fg="#c9d5e4", font=("Tahoma", 9), anchor="e").pack(fill="x", padx=20, pady=(0, 14))
+        tk.Label(top, text=f"{asset['code']}     •     {METHODS.get(asset.get('depreciationMethod'), '')}     •     صافي القيمة: {fmt(val['netBookValue'], self.decimal_places)} {self.currency}", bg=NAVY, fg="#c9d5e4", font=("Tahoma", 9), anchor="e").pack(fill="x", padx=20, pady=(0, 14))
         frame = tk.Frame(dialog, bg=WHITE)
         frame.pack(fill="both", expand=True, padx=18, pady=18)
         cols = ("period", "beginning", "expense", "accumulated", "ending")
@@ -432,7 +461,7 @@ class AosolApp(tk.Tk):
         hs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
         for row in schedule:
-            tree.insert("", "end", values=(row["period"], fmt(float(row["beginning"])), fmt(float(row["expense"])), fmt(float(row["accumulated"])), fmt(float(row["ending"]))))
+            tree.insert("", "end", values=(row["period"], fmt(float(row["beginning"]), self.decimal_places), fmt(float(row["expense"]), self.decimal_places), fmt(float(row["accumulated"]), self.decimal_places), fmt(float(row["ending"]), self.decimal_places)))
         tree.pack(side="top", fill="both", expand=True)
         vs.pack(side="right", fill="y")
         hs.pack(side="bottom", fill="x")
@@ -459,9 +488,9 @@ class AosolApp(tk.Tk):
             return
         try:
             if Path(path).suffix.lower() == ".csv":
-                export_csv(path, assets_to_export)
+                export_csv(path, assets_to_export, decimals=self.decimal_places)
             else:
-                export_assets_workbook(path, assets_to_export, self.company, self.currency)
+                export_assets_workbook(path, assets_to_export, self.company, self.currency, decimals=self.decimal_places)
             messagebox.showinfo("تم التصدير", f"تم حفظ سجل الأصول بنجاح:\n{path}", parent=self)
         except ImportError:
             messagebox.showerror("مكتبة ناقصة", "مكتبة openpyxl غير مثبّتة. أعد تثبيت التطبيق أو استخدم CSV.", parent=self)
@@ -527,6 +556,10 @@ class AosolApp(tk.Tk):
                 self.company = self.store.get_setting("company_name") or self.company
                 self.commercial_reg = self.store.get_setting("commercial_reg") or ""
                 self.tax_number = self.store.get_setting("tax_number") or ""
+                try:
+                    self.decimal_places = max(0, min(8, int(self.store.get_setting("decimal_places") or "2")))
+                except (TypeError, ValueError):
+                    self.decimal_places = 2
                 self.refresh()
                 messagebox.showinfo("اكتملت الاستعادة", f"تم استيراد {count} أصل.", parent=self)
             except Exception as exc:
@@ -541,11 +574,15 @@ class AosolApp(tk.Tk):
             if suffix == ".json":
                 data = json.loads(Path(path).read_text(encoding="utf-8"))
                 count = self.store.restore(data, replace=False)
+                try:
+                    self.decimal_places = max(0, min(8, int(self.store.get_setting("decimal_places") or "2")))
+                except (TypeError, ValueError):
+                    self.decimal_places = 2
                 self.refresh()
                 messagebox.showinfo("اكتملت الاستعادة", f"تم استيراد {count} أصل من النسخة الاحتياطية.", parent=self)
                 return
             existing_codes = {str(asset.get("code", "")).strip() for asset in self.assets}
-            batch = parse_import_file(path, existing_codes, self.categories)
+            batch = parse_import_file(path, existing_codes, self.categories, existing_assets=self.assets)
             if batch["rowsScanned"] == 0:
                 messagebox.showinfo("لا توجد صفوف", "لم أجد بيانات أصول تحت صف العناوين. املأ ورقة «قالب الأصول» ثم أعد المحاولة.", parent=self)
                 return
@@ -555,9 +592,13 @@ class AosolApp(tk.Tk):
 
     def _commit_import(self, assets: list[dict[str, Any]]) -> None:
         try:
-            self.store.save_many(assets)
+            result = self.store.upsert_many(assets)
             self.refresh()
-            messagebox.showinfo("اكتمل الاستيراد", f"تمت إضافة {len(assets)} أصل إلى قاعدة البيانات المحلية.", parent=self)
+            messagebox.showinfo(
+                "اكتمل الاستيراد",
+                f"تمت إضافة {result['added']} أصل جديد وتحديث {result['updated']} أصل موجود في قاعدة البيانات المحلية.",
+                parent=self,
+            )
         except sqlite3.IntegrityError as exc:
             messagebox.showerror("تعذر إتمام الاستيراد", f"لم يُحفظ أي أصل لأن رمزًا مكررًا ظهر أثناء العملية.\n{exc}", parent=self)
         except Exception as exc:
@@ -581,6 +622,7 @@ class AosolApp(tk.Tk):
         reg_var = tk.StringVar(value=self.commercial_reg)
         tax_var = tk.StringVar(value=self.tax_number)
         currency_var = tk.StringVar(value=self.currency)
+        decimals_var = tk.StringVar(value=str(self.decimal_places))
         preferences = load_app_preferences()
         data_directory_var = tk.StringVar(value=str(self.store.path.parent))
         backup_directory_var = tk.StringVar(value=str(preferences.get("backup_directory") or configured_backup_directory()))
@@ -597,6 +639,12 @@ class AosolApp(tk.Tk):
         tk.Label(currency_row, text="العملة", bg=WHITE, fg=INK, font=("Tahoma", 10), width=17, anchor="e").pack(side="right")
         currencies = ["ريال يمني", "ريال سعودي", "دولار أمريكي", "درهم إماراتي", "جنيه مصري", "دينار كويتي", "ريال قطري", "ريال عماني"]
         ttk.Combobox(currency_row, textvariable=currency_var, values=currencies, justify="right", font=("Tahoma", 10)).pack(side="left", fill="x", expand=True, ipady=5)
+
+        decimal_row = tk.Frame(form, bg=WHITE)
+        decimal_row.pack(fill="x", padx=20, pady=9)
+        tk.Label(decimal_row, text="الخانات العشرية للتقارير", bg=WHITE, fg=INK, font=("Tahoma", 10), width=22, anchor="e").pack(side="right")
+        tk.Spinbox(decimal_row, from_=0, to=8, textvariable=decimals_var, width=6, justify="center", font=("Tahoma", 10), relief="solid", bd=1).pack(side="right", padx=(0, 10), ipady=5)
+        tk.Label(decimal_row, text="من 0 إلى 8 — يغيّر العرض والتقارير فقط، ولا يغيّر دقة الحسابات الداخلية.", bg=WHITE, fg=MUTED, font=("Tahoma", 8), anchor="e").pack(side="right", padx=8)
 
         category_row = tk.Frame(form, bg="#f5f8fb", highlightbackground=BORDER, highlightthickness=1)
         category_row.pack(fill="x", padx=20, pady=(12, 4))
@@ -638,8 +686,11 @@ class AosolApp(tk.Tk):
                 data_dir = Path(data_directory_var.get().strip()).expanduser().resolve()
                 backup_dir = prepare_writable_directory(backup_directory_var.get().strip())
                 interval_days = int(backup_days_var.get().strip())
+                decimal_places = int(decimals_var.get().strip())
                 if not 1 <= interval_days <= 3650:
                     raise ValueError("فاصل النسخ يجب أن يكون بين يوم واحد و3650 يومًا.")
+                if not 0 <= decimal_places <= 8:
+                    raise ValueError("عدد الخانات العشرية يجب أن يكون بين 0 و8.")
                 current_dir = self.store.path.parent.resolve()
                 if data_dir != current_dir:
                     new_db = copy_database_to_directory(self.store.conn, data_dir)
@@ -655,6 +706,7 @@ class AosolApp(tk.Tk):
                 target_store.set_setting("commercial_reg", new_reg)
                 target_store.set_setting("tax_number", new_tax)
                 target_store.set_setting("currency", new_currency)
+                target_store.set_setting("decimal_places", str(decimal_places))
                 updated_preferences = dict(preferences)
                 old_backup_dir = str(preferences.get("backup_directory") or configured_backup_directory())
                 updated_preferences.update({
@@ -673,6 +725,7 @@ class AosolApp(tk.Tk):
                     new_store = None
                     old_store.close()
                 self.company, self.commercial_reg, self.tax_number, self.currency = new_company, new_reg, new_tax, new_currency
+                self.decimal_places = decimal_places
                 dialog.destroy()
                 self.refresh()
                 messagebox.showinfo("تم حفظ الإعدادات", "حُفظت إعدادات التخزين والنسخ الاحتياطية بنجاح.", parent=self)
